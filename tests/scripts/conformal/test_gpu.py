@@ -14,7 +14,7 @@ import torch
 
 from autocast.scripts.conformal import calibrate, sufficiency
 
-from .conftest import make_synthetic_dump, save_dump
+from .conftest import PAPER_SETTINGS, make_synthetic_dump, save_dump
 
 _HAS_CUDA = torch.cuda.is_available()
 _SKIP_REASON = "No CUDA device available for the CPU/CUDA parity test"
@@ -59,6 +59,7 @@ def test_cpu_cuda_parity_run_combination(tmp_path):
             pred_cal=calibration["preds"].to(device),
             true_test=test["trues"].to(device),
             pred_test=test["preds"].to(device),
+            settings=PAPER_SETTINGS.scoring,
             sample_seed=123,
         )
 
@@ -172,6 +173,7 @@ def test_calibrate_and_sufficiency_benchmark(tmp_path):
         paper_valid_path=pv_path,
         paper_test_path=pt_path,
         out_dir=tmp_path / "eval_conformal",
+        settings=PAPER_SETTINGS,
         device=device,
     )
     torch.cuda.synchronize()
@@ -186,7 +188,10 @@ def test_calibrate_and_sufficiency_benchmark(tmp_path):
     torch.cuda.reset_peak_memory_stats()
     start = time.time()
     sufficiency.sufficiency(
-        new_path=new_path, out_dir=tmp_path / "eval_conformal", device=device
+        new_path=new_path,
+        out_dir=tmp_path / "eval_conformal",
+        settings=PAPER_SETTINGS,
+        device=device,
     )
     torch.cuda.synchronize()
     sufficiency_seconds = time.time() - start

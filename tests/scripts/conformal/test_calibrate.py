@@ -1,4 +1,6 @@
 import json
+import sys
+from dataclasses import replace
 
 import pandas as pd
 import pytest
@@ -8,8 +10,15 @@ from autouq.calibrators.mathutils import gaussian_crps
 
 from autocast.scripts.conformal import calibrate, writers
 from autocast.scripts.conformal.data import CalibrationSource, TestSource
+from autocast.scripts.conformal.settings import ScoringSettings
 
-from .conftest import make_grouped_dump, make_synthetic_dump, save_dump
+from .conftest import (
+    PAPER_SETTINGS,
+    make_grouped_dump,
+    make_synthetic_dump,
+    save_dump,
+    save_settings,
+)
 
 
 def test_calibrate_writes_full_layout_for_all_four_combinations(tmp_path):
@@ -31,6 +40,7 @@ def test_calibrate_writes_full_layout_for_all_four_combinations(tmp_path):
         paper_valid_path=paper_valid_path,
         paper_test_path=paper_test_path,
         out_dir=out_dir,
+        settings=PAPER_SETTINGS,
         device="cpu",  # tiny synthetic data -- GPU launch overhead dominates
     )
 
@@ -86,6 +96,83 @@ def test_calibrate_writes_full_layout_for_all_four_combinations(tmp_path):
     assert calibrator["emos"]["per"] == ("time",)
 
 
+def test_calibrate_follows_non_default_settings(tmp_path, monkeypatch):
+    """Every output follows the settings: nothing is left fixed at the paper's.
+
+    Run through the command line, so that ``--settings`` and ``--split-seed``
+    are covered too.
+    """
+    argv = ["calibrate", "--device", "cpu"]
+    for seed, name in enumerate(("new", "paper-valid", "paper-test")):
+        path = tmp_path / f"{name}.pt"
+        save_dump(make_synthetic_dump(b_total=20, n_frames=4, seed=seed), path)
+        argv += [f"--{name}", str(path)]
+    scoring = ScoringSettings(
+        alpha=0.2,
+        levels=(0.5, 0.8),
+        windows=((0, 2), (2, 4)),
+        n_bootstrap=1,
+        n_sample_field_trajectories=2,
+    )
+    settings = replace(
+        PAPER_SETTINGS,
+        scoring=scoring,
+        split=replace(PAPER_SETTINGS.split, seed=6, test_size=6),
+    )
+    out_dir = tmp_path / "eval_conformal"
+    save_settings(settings, tmp_path / "settings.yaml")
+    argv += ["--settings", str(tmp_path / "settings.yaml"), "--split-seed", "7"]
+    monkeypatch.setattr(sys, "argv", [*argv, "--out", str(out_dir)])
+    sample_seeds = []
+    run_combination = calibrate.run_combination
+
+    def spy(*args, **kwargs):
+        sample_seeds.append(kwargs["sample_seed"])
+        run_combination(*args, **kwargs)
+
+    monkeypatch.setattr(calibrate, "run_combination", spy)
+    calibrate.main()
+
+    assert sample_seeds == [7] * 4
+    manifest = json.loads((out_dir / "manifest.json").read_text())
+    assert manifest["settings"]["scoring"]["n_bootstrap"] == 1
+    assert manifest["split"]["seed"] == manifest["settings"]["split"]["seed"] == 7
+    assert manifest["windows"] == [[0, 2], [2, 4]]
+    assert len(manifest["split"]["new_test_idx"]) == 6
+    readme = " ".join((out_dir / "README.md").read_text().split())
+    assert "nominal level from 50% to 80%" in readme
+    assert "the 2 levels and the channels. The 80% coverage" in readme
+
+    combo_dir = out_dir / "calib-new__test-paper"
+    windows = {p.stem for p in (combo_dir / "raw").glob("rollout_coverage_window_*")}
+    assert windows == {f"rollout_coverage_window_{w}" for w in ("0-2", "2-4")}
+    table = pd.read_csv(combo_dir / "raw" / "rollout_coverage_window_0-2.csv")
+    assert list(table["coverage_level"]) == [0.5, 0.8]
+    maps = torch.load(combo_dir / "coverage_map_windows.pt")
+    assert list(maps["conformal"]) == ["0-2", "2-4"]
+    assert torch.load(combo_dir / "bands.pt")["alpha"] == 0.2
+    assert torch.load(combo_dir / "sample_fields.pt")["truth"].shape[0] == 2
+
+    summary = pd.read_csv(combo_dir / "summary.csv", index_col="method")
+    # one resample has no spread
+    assert summary["winkler_80_boot_std"].tolist() == [0, 0, 0]
+    # exchangeable data: a band made for another level would sit elsewhere
+    assert abs(summary.loc["conformal", "coverage_80"] - 0.8) < 0.05
+
+
+def test_calibrate_keeps_enough_trajectories_for_the_highest_level(tmp_path):
+    """The 95% level needs 19 calibration trajectories, more than alpha=0.1's 9."""
+    paths = {}
+    for name, b_total in (("new", 40), ("paper_valid", 20), ("paper_test", 5)):
+        paths[f"{name}_path"] = tmp_path / f"{name}.pt"
+        dump = make_synthetic_dump(b_total=b_total, n_frames=2)
+        save_dump(dump, paths[f"{name}_path"])
+    out_dir = tmp_path / "out"
+    calibrate.calibrate(**paths, out_dir=out_dir, settings=PAPER_SETTINGS, device="cpu")
+    split = json.loads((out_dir / "manifest.json").read_text())["split"]
+    assert len(split["new_calibration_idx"]) == 19
+
+
 def test_calibrate_with_balanced_split(tmp_path):
     new_path = tmp_path / "new.pt"
     paper_valid_path = tmp_path / "paper_valid.pt"
@@ -110,6 +197,7 @@ def test_calibrate_with_balanced_split(tmp_path):
         paper_valid_path=paper_valid_path,
         paper_test_path=paper_test_path,
         out_dir=out_dir,
+        settings=PAPER_SETTINGS,
         balance_by_scalars=True,
         device="cpu",  # tiny synthetic data -- GPU launch overhead dominates
     )
@@ -139,6 +227,7 @@ def test_run_combination_is_reproducible_across_runs(tmp_path):
             pred_cal=calibration["preds"],
             true_test=test["trues"],
             pred_test=test["preds"],
+            settings=PAPER_SETTINGS.scoring,
             sample_seed=123,
         )
 
@@ -245,6 +334,7 @@ def test_calibrate_balanced_split_needs_constant_scalars(tmp_path):
             paper_valid_path=tmp_path / "paper_valid.pt",
             paper_test_path=tmp_path / "paper_test.pt",
             out_dir=tmp_path / "out",
+            settings=PAPER_SETTINGS,
             balance_by_scalars=True,
             device="cpu",
         )

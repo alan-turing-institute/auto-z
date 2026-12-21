@@ -19,7 +19,7 @@ Which score comes from where
 - Intervals come from each calibrator's ``.predict()`` (raw: empirical
   ensemble quantiles via :func:`raw_interval_multi`; EMOS/conformal: the
   ``autouq`` calibrator's own ``.predict()``), evaluated once on the full
-  test set at the full :data:`LEVELS` grid, then sliced per window/frame --
+  test set at the full grid of coverage levels, then sliced per window/frame --
   never refit per window.
 - **CRPS, spread-skill ratio (SSR), ensemble spread, ensemble skill, NRMSE,
   VRMSE** need actual ensemble members, so they reuse
@@ -101,31 +101,11 @@ from autocast.metrics.ensemble import (
     EnsembleSpread,
     SpreadSkillRatio,
 )
+from autocast.scripts.conformal.settings import ScoringSettings
 from autocast.types import TensorBTSC, TensorBTSCM, TensorC
 
-#: Headline miscoverage level: 90% central intervals.
-NOMINAL_ALPHA = 0.1
-NOMINAL_LEVEL = round(1.0 - NOMINAL_ALPHA, 2)
-
-#: Reliability grid for `rollout_coverage_window_<w>.csv` and the "coverage"
-#: (average absolute calibration error) column of `rollout_metrics.csv`.
-LEVELS: tuple[float, ...] = tuple(round(0.05 * i, 2) for i in range(1, 20))
-
-#: Rollout windows: the paper's own (`encoder_processor_decoder.yaml`'s
-#: `metric_windows_rollout`), sliced ``[start, end)`` as the eval does, plus two
-#: extra windows that split its ``[31, 99)`` tail exactly (D9, D30).
-WINDOWS: tuple[tuple[int, int], ...] = (
-    (0, 1),
-    (0, 4),
-    (6, 12),
-    (13, 30),
-    (31, 99),
-    (31, 65),
-    (65, 99),
-)
-
 #: Default frame-block size for `per_frame_ingredients`/`rank_histogram_per_frame`:
-#: bounds the peak size of the per-block `(B, block, H, W, C, len(LEVELS))`
+#: bounds the peak size of the per-block `(B, block, H, W, C, n_levels)`
 #: coverage tensor (the one broadcast in this module large enough, at the
 #: real H=W=64 scale, to be worth chunking -- see the module docstring).
 DEFAULT_FRAME_BLOCK_SIZE = 20
@@ -152,17 +132,20 @@ class FittedMethod:
     method
         Which method this is.
     lower, upper
-        Central interval bounds at every level in :data:`LEVELS`, shape
-        ``(B, T, H, W, C, len(LEVELS))``.
+        Central interval bounds at every level in ``settings.levels``, shape
+        ``(B, T, H, W, C, n_levels)``.
     samples
         Ensemble members for sample-based scores, shape ``(B, T, H, W, C, M)``,
         or ``None`` for conformal (bands only, no members).
+    settings
+        The levels the bands were computed at, and what to score them on.
     """
 
     method: Method
     lower: TensorBTSCM
     upper: TensorBTSCM
     samples: TensorBTSCM | None
+    settings: ScoringSettings
 
 
 def seeded_generator(seed: int, device: torch.device | str) -> torch.Generator:
@@ -217,7 +200,7 @@ def raw_interval_multi(
     GB for the same 38-quantile call (bit-identical results, float32
     round-off only) -- this was the single largest contributor to this
     package's excess GPU memory (:func:`fit_raw` calls this with the full
-    19-level :data:`LEVELS` grid, i.e. 38 quantiles, as the very first step
+    paper's 19-level grid, i.e. 38 quantiles, as the very first step
     of every calibration combination).
 
     Parameters
@@ -260,7 +243,7 @@ def band_coverage_multi(
     ``true`` everywhere else, plus ``(..., n_levels)``); returns that same
     shape. This is what lets :func:`coverage_calibration_error`,
     :func:`coverage_reliability_table`, and :func:`per_frame_ingredients`
-    score every level in one call instead of looping over `LEVELS`.
+    score every level in one call instead of looping over the levels.
     """
     return ((true.unsqueeze(-1) >= lower) & (true.unsqueeze(-1) <= upper)).float()
 
@@ -306,7 +289,7 @@ def coverage_map_slice(
     """Per-pixel, per-channel coverage at one level, pooled over batch and time.
 
     Deliberately takes single-level ``(lower, upper)`` slices (not a
-    :class:`FittedMethod`'s full :data:`LEVELS`-grid tensor): callers should
+    :class:`FittedMethod`'s full all-levels tensor): callers should
     extract this small ``(H, W, ..., C)`` result and drop the much larger
     grid tensor immediately afterward -- see
     :func:`autocast.scripts.conformal.calibrate.run_combination`'s docstring
@@ -316,9 +299,12 @@ def coverage_map_slice(
 
 
 def coverage_map_by_window(
-    true: TensorBTSC, lower: TensorBTSC, upper: TensorBTSC
+    true: TensorBTSC,
+    lower: TensorBTSC,
+    upper: TensorBTSC,
+    windows: Sequence[tuple[int, int]],
 ) -> dict[tuple[int, int], torch.Tensor]:
-    """:func:`coverage_map_slice` within each of :func:`windows_within`'s windows.
+    """:func:`coverage_map_slice` within each of ``windows``.
 
     Each value is ``(H, W, ..., C)``, pooled over the batch and that window's
     frames only, so the maps show how the spatial pattern of coverage changes
@@ -330,7 +316,7 @@ def coverage_map_by_window(
             _window_slice(lower, window),
             _window_slice(upper, window),
         )
-        for window in windows_within(true.shape[1])
+        for window in windows
     }
 
 
@@ -381,19 +367,6 @@ def coverage_reliability_table(
     per_channel_np = per_channel.movedim(-1, 0).cpu().numpy()  # (len(levels), C)
     observed_means = per_channel_np.mean(axis=1).tolist()
     return list(levels), observed_means, per_channel_np
-
-
-def windows_within(n_frames: int) -> list[tuple[int, int]]:
-    """`WINDOWS` clipped to `[0, n_frames)`, dropping any that become empty.
-
-    Production dumps always have T=100 frames, so every configured window
-    fits. Test dumps are often shorter; mirrors
-    ``autocast.metrics.trajectory.TrajectoryMetricAccumulator.update``'s own
-    windowing convention (clip ``end``, skip when ``start >= end``) rather
-    than silently scoring an empty slice.
-    """
-    clipped = ((start, min(end, n_frames)) for start, end in WINDOWS)
-    return [(start, end) for start, end in clipped if start < end]
 
 
 def _window_slice(tensor: torch.Tensor, window: tuple[int, int]) -> torch.Tensor:
@@ -551,7 +524,8 @@ def window_row(
     true_w = _window_slice(true, window)
     lower_w = _window_slice(fitted.lower, window)
     upper_w = _window_slice(fitted.upper, window)
-    level_index = LEVELS.index(NOMINAL_LEVEL)
+    settings = fitted.settings
+    nominal = settings.nominal_index
 
     row: dict[str, float] = {}
     if fitted.samples is not None:
@@ -563,10 +537,12 @@ def window_row(
 
     row["winkler"] = float(
         band_winkler(
-            true_w, lower_w[..., level_index], upper_w[..., level_index], NOMINAL_ALPHA
+            true_w, lower_w[..., nominal], upper_w[..., nominal], settings.alpha
         ).mean()
     )
-    row["coverage"] = coverage_calibration_error(true_w, lower_w, upper_w, LEVELS)
+    row["coverage"] = coverage_calibration_error(
+        true_w, lower_w, upper_w, settings.levels
+    )
     return row
 
 
@@ -586,7 +562,7 @@ def per_frame_ingredients(
     Every member-based metric and Winkler are computed for all ``T`` frames
     in one call each (no Python loop over frames). Coverage is computed
     ``frame_block_size`` frames at a time -- the one broadcast here
-    (``(B, block, H, W, C, len(LEVELS))``) that is worth bounding in memory
+    (``(B, block, H, W, C, n_levels)``) that is worth bounding in memory
     at the real H=W=64 scale; each block still covers many frames per
     iteration, not one. All sums are accumulated in float64.
 
@@ -596,14 +572,14 @@ def per_frame_ingredients(
         One row per frame, columns ``frame``, ``n``, ``sum_<metric>`` for
         each metric available to ``fitted`` (all seven for raw/EMOS; only
         ``sum_winkler`` for conformal), ``coverage_total_count`` and
-        ``covered_<level>`` for each level in :data:`LEVELS` (pooled over
+        ``covered_<level>`` for each level of ``fitted`` (pooled over
         channels), and ``coverage_count_per_channel`` and
         ``covered_<level>_channel_<c>`` (per channel, which the coverage
         calibration error needs).
     """
     n_frames = true.shape[1]
     n_trajectories = true.shape[0]
-    level_index = LEVELS.index(NOMINAL_LEVEL)
+    settings = fitted.settings
 
     data: dict[str, np.ndarray] = {
         "frame": np.arange(n_frames),
@@ -617,9 +593,9 @@ def per_frame_ingredients(
 
     winkler_vals = band_winkler(
         true,
-        fitted.lower[..., level_index],
-        fitted.upper[..., level_index],
-        NOMINAL_ALPHA,
+        fitted.lower[..., settings.nominal_index],
+        fitted.upper[..., settings.nominal_index],
+        settings.alpha,
     )  # (B, T, H, W, C)
     winkler_sum_per_frame = winkler_vals.double().mean(dim=(2, 3, 4)).sum(dim=0)  # (T,)
     data["sum_winkler"] = winkler_sum_per_frame.cpu().numpy()
@@ -634,14 +610,14 @@ def per_frame_ingredients(
         end = min(start + frame_block_size, n_frames)
         covered = band_coverage_multi(
             true[:, start:end], fitted.lower[:, start:end], fitted.upper[:, start:end]
-        )  # (B, block, H, W, C, len(LEVELS))
+        )  # (B, block, H, W, C, n_levels)
         covered_blocks.append(
             covered.double().sum(dim=(0, 2, 3))
-        )  # (block, C, len(LEVELS))
+        )  # (block, C, n_levels)
     covered_by_frame = torch.cat(covered_blocks, dim=0).cpu().numpy()  # (T, C, L)
-    for i, level in enumerate(LEVELS):
+    for i, level in enumerate(settings.levels):
         data[f"covered_{level:.2f}"] = covered_by_frame[:, :, i].sum(axis=1)
-    for i, level in enumerate(LEVELS):
+    for i, level in enumerate(settings.levels):
         for channel in range(n_channels):
             data[f"covered_{level:.2f}_channel_{channel}"] = covered_by_frame[
                 :, channel, i
@@ -655,14 +631,16 @@ def reconstruct_window_metric(
 ) -> float:
     """Rebuild one ``sum_<metric>``-backed window value from the ingredients."""
     start, end = window
-    subset = ingredients[(ingredients["frame"] >= start) & (ingredients["frame"] < end)]
+    subset = ingredients.loc[
+        (ingredients["frame"] >= start) & (ingredients["frame"] < end)
+    ]
     return float(subset[f"sum_{metric}"].sum() / subset["n"].sum())
 
 
 def reconstruct_window_coverage(
     ingredients: pd.DataFrame,
     window: tuple[int, int],
-    levels: Sequence[float] = LEVELS,
+    levels: Sequence[float],
 ) -> float:
     """Rebuild a window's coverage calibration error from the ingredients.
 
@@ -679,7 +657,7 @@ def reconstruct_window_coverage(
 
 
 def observed_coverage_from_ingredients(
-    ingredients: pd.DataFrame, levels: Sequence[float] = LEVELS
+    ingredients: pd.DataFrame, levels: Sequence[float]
 ) -> np.ndarray:
     """Observed coverage per frame, channel and level from the ingredient counts.
 
@@ -761,7 +739,7 @@ def bootstrap_summary(
     fitted: FittedMethod,
     true: TensorBTSC,
     *,
-    n_boot: int = 200,
+    n_boot: int,
     seed: int,
 ) -> dict[str, float]:
     """Headline scores over the whole rollout, with bootstrap std over trajectories.
@@ -799,21 +777,23 @@ def bootstrap_summary(
     Returns:
     -------
     dict
-        ``coverage_90``, ``winkler_90``, and -- for raw/EMOS only --
+        ``coverage_<p>``, ``winkler_<p>`` at the headline level (``p`` = 90 at
+        alpha=0.1), and -- for raw/EMOS only --
         ``nrmse``, ``vrmse``, ``crps``, ``ssr``, ``exkurt_last_frame``, each
         paired with a ``<name>_boot_std`` key.
     """
     b_total = true.shape[0]
     device = true.device
-    level_index = LEVELS.index(NOMINAL_LEVEL)
-    lower_90 = fitted.lower[..., level_index]
-    upper_90 = fitted.upper[..., level_index]
+    settings = fitted.settings
+    percent = round(100 * settings.nominal_level)
+    lower = fitted.lower[..., settings.nominal_index]
+    upper = fitted.upper[..., settings.nominal_index]
 
     per_traj_frame: dict[str, torch.Tensor] = {
-        "coverage_90": band_coverage(true, lower_90, upper_90)
+        f"coverage_{percent}": band_coverage(true, lower, upper)
         .double()
         .mean(dim=(2, 3, 4)),
-        "winkler_90": band_winkler(true, lower_90, upper_90, NOMINAL_ALPHA)
+        f"winkler_{percent}": band_winkler(true, lower, upper, settings.alpha)
         .double()
         .mean(dim=(2, 3, 4)),
     }

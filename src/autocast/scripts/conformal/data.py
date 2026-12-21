@@ -20,7 +20,7 @@ import hashlib
 import importlib.metadata
 import os
 import subprocess
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -28,22 +28,12 @@ from typing import Any
 
 import torch
 
+from autocast.scripts.conformal.settings import (
+    ConformalSettings,
+    SplitSettings,
+    conformal_min_calibration,
+)
 from autocast.types import TensorBC, TensorBTSC, TensorBTSCM
-
-#: Conformal's hard floor for alpha=0.1: order = ceil((n+1)*0.9) <= n needs
-#: n >= 9 (`autouq.calibrators.conformal.conformal.ConformalCalibrator
-#: .score_quantile`). Used as the default minimum calibration-set size so a
-#: fixed split never starves the smallest feasible calibration count.
-CONFORMAL_MIN_CALIBRATION = 9
-
-#: Split of the 150-trajectory new set: ~100 calibration / ~50 test.
-DEFAULT_TEST_SIZE = 50
-DEFAULT_SPLIT_SEED = 20260709
-
-#: Gray-Scott balanced split (D18): 17 calibration + 8 test per pattern,
-#: 6 patterns * 25 trajectories/pattern = 150 total.
-DEFAULT_BALANCED_CALIBRATION_PER_GROUP = 17
-DEFAULT_BALANCED_TEST_PER_GROUP = 8
 
 _MD5_CHUNK_SIZE = 8 * 1024 * 1024
 
@@ -160,9 +150,9 @@ def load_prediction_dump(path: str | Path) -> PredictionDump:
 def fixed_split(
     b_total: int,
     *,
-    test_size: int = DEFAULT_TEST_SIZE,
-    seed: int = DEFAULT_SPLIT_SEED,
-    min_calibration: int = CONFORMAL_MIN_CALIBRATION,
+    test_size: int,
+    seed: int,
+    min_calibration: int,
 ) -> SplitIndices:
     """Deterministic calibration/test trajectory split.
 
@@ -171,8 +161,8 @@ def fixed_split(
     test set and a calibration set holding the remainder. At production scale
     (``b_total`` ~150) this reproduces the plan's ~100 calibration / ~50 test
     split exactly. At small dumps, ``test_size`` is clamped down so the
-    calibration set keeps at least ``min_calibration`` trajectories (the
-    conformal hard floor for alpha=0.1).
+    calibration set keeps at least ``min_calibration`` trajectories
+    (:func:`~autocast.scripts.conformal.settings.conformal_min_calibration`).
 
     Parameters
     ----------
@@ -209,9 +199,9 @@ def fixed_split(
 def balanced_split_by_scalars(
     constant_scalars: TensorBC,
     *,
-    n_calibration_per_group: int = DEFAULT_BALANCED_CALIBRATION_PER_GROUP,
-    n_test_per_group: int = DEFAULT_BALANCED_TEST_PER_GROUP,
-    seed: int = DEFAULT_SPLIT_SEED,
+    n_calibration_per_group: int,
+    n_test_per_group: int,
+    seed: int,
 ) -> SplitIndices:
     """Stratify the calibration/test split by distinct ``constant_scalars`` rows.
 
@@ -276,8 +266,39 @@ def balanced_split_by_scalars(
     )
 
 
+def split_new_set(
+    new_dump: PredictionDump,
+    split: SplitSettings,
+    *,
+    alpha: float,
+    balance_by_scalars: bool,
+) -> SplitIndices:
+    """Split the new set into calibration and test trajectories.
+
+    :func:`balanced_split_by_scalars` if ``balance_by_scalars``, else
+    :func:`fixed_split` keeping enough calibration trajectories for ``alpha``,
+    the smallest miscoverage the caller will ask conformal prediction for.
+    """
+    if not balance_by_scalars:
+        return fixed_split(
+            new_dump.n_trajectories,
+            test_size=split.test_size,
+            seed=split.seed,
+            min_calibration=conformal_min_calibration(alpha),
+        )
+    if new_dump.constant_scalars is None:
+        msg = "--balance-by-scalars requires constant_scalars in the new-set dump."
+        raise ValueError(msg)
+    return balanced_split_by_scalars(
+        new_dump.constant_scalars,
+        n_calibration_per_group=split.balanced_calibration_per_group,
+        n_test_per_group=split.balanced_test_per_group,
+        seed=split.seed,
+    )
+
+
 def draw_calibration_subset(
-    pool_idx: torch.Tensor, k: int, draw_idx: int, seed0: int = DEFAULT_SPLIT_SEED
+    pool_idx: torch.Tensor, k: int, draw_idx: int, seed0: int
 ) -> torch.Tensor:
     """Seeded, reproducible K-sized draw from the calibration pool.
 
@@ -336,10 +357,7 @@ def build_manifest(
     paper_test_dump: PredictionDump,
     new_split: SplitIndices,
     balanced_by_scalars: bool,
-    split_seed: int,
-    alpha: float,
-    levels: list[float],
-    windows: list[tuple[int, int]],
+    settings: ConformalSettings,
     relative_to: Path | None = None,
 ) -> dict[str, Any]:
     """Assemble the run manifest written as ``manifest.json``.
@@ -353,14 +371,10 @@ def build_manifest(
     balanced_by_scalars
         Whether ``new_split`` came from :func:`balanced_split_by_scalars`
         rather than :func:`fixed_split`.
-    split_seed
-        Seed used for the split.
-    alpha
-        Headline miscoverage level (e.g. 0.1 for 90% intervals).
-    levels
-        Coverage-level grid used for reliability curves.
-    windows
-        Rollout windows used for ``rollout_metrics.csv``.
+    settings
+        The run's settings. Its scoring and split sections are recorded under
+        ``settings``; the split seed, alpha, levels and windows also keep their
+        own entries. The sweep records its own in ``sufficiency.json``.
     relative_to
         If given, input paths are recorded relative to this directory (the
         output folder), so the manifest stays valid when the folder moves to
@@ -370,9 +384,10 @@ def build_manifest(
     -------
     dict
         JSON-serializable manifest: input paths, md5 and trajectory counts,
-        split indices, seeds,
-        alpha, levels, windows, this repository's git commit, the installed
-        autouq version, and a UTC timestamp.
+        split indices, seeds, alpha, levels, windows, the scoring and split
+        settings, this
+        repository's git commit, the installed autouq version, and a UTC
+        timestamp.
     """
 
     def describe(dump: PredictionDump) -> dict[str, Any]:
@@ -393,13 +408,17 @@ def build_manifest(
         },
         "split": {
             "balanced_by_scalars": balanced_by_scalars,
-            "seed": split_seed,
+            "seed": settings.split.seed,
             "new_calibration_idx": sorted(new_split.calibration.tolist()),
             "new_test_idx": sorted(new_split.test.tolist()),
         },
-        "alpha": alpha,
-        "levels": list(levels),
-        "windows": [list(window) for window in windows],
+        "alpha": settings.scoring.alpha,
+        "levels": list(settings.scoring.levels),
+        "windows": [list(window) for window in settings.scoring.windows],
+        "settings": {
+            "scoring": asdict(settings.scoring),
+            "split": asdict(settings.split),
+        },
         "git_commit": git_commit(),
         "autouq_version": autouq_version(),
         "generated_at_utc": datetime.now(UTC).isoformat(),

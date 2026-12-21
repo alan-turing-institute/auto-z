@@ -42,8 +42,8 @@ def _write_yaml(path: Path, content: dict) -> None:
 
 
 @pytest.fixture
-def fm_layout(tmp_path, monkeypatch):
-    """A minimal FM model + system, wired into MODELS/SYSTEMS, with every file on disk.
+def fm_layout(tmp_path):
+    """A minimal FM model + system in ``study.yaml``, with every file on disk.
 
     Mirrors the real layout ``preflight_predict`` walks: a processor run with a
     resolved eval config, a companion autoencoder run, and paper/new dataset
@@ -90,30 +90,113 @@ def fm_layout(tmp_path, monkeypatch):
             (root / "datasets" / dataset / split / "data.pt").write_bytes(b"data")
         (root / "datasets" / dataset / "stats.yml").write_text("mean: 0\nstd: 1\n")
 
-    monkeypatch.setitem(r.SYSTEMS, "test_sys", r.System(paper_dataset, new_dataset))
-    monkeypatch.setitem(
-        r.MODELS,
-        "fm_test",
-        r.Model("test_sys", run, "processor.ckpt", "eval", ae_run),
+    _write_yaml(
+        root / "study.yaml",
+        {
+            "n_members": 6,
+            "saved_config_prefixes": ["/projects/paper"],
+            "systems": {
+                "test_sys": {"paper_dataset": paper_dataset, "new_dataset": new_dataset}
+            },
+            "models": {
+                "fm_test": {
+                    "system": "test_sys",
+                    "run": run,
+                    "checkpoint": "processor.ckpt",
+                    "paper_eval_dir": "eval",
+                    "autoencoder_run": ae_run,
+                }
+            },
+        },
     )
     return root
 
 
-def test_preflight_predict_composes_and_reports_no_missing_files(fm_layout):
-    cfg = r.preflight_predict(fm_layout, "fm_test", [r.PredictionSet.PAPER_TEST])
+@pytest.fixture
+def study(fm_layout):
+    return r.load_study(fm_layout / "study.yaml")
+
+
+def _argv(root: Path, stage: str, *options: str) -> list[str]:
+    study_path = str(root / "study.yaml")
+    base = ["run_conformal_paper.py", "--root", str(root), "--study", study_path]
+    return [*base, stage, "--model", "fm_test", *options]
+
+
+def test_paper_study_file_loads_the_eight_models():
+    paper = r.load_study(r.DEFAULT_STUDY_PATH)
+    assert len(paper.models) == 8
+    assert [k for k, v in paper.systems.items() if v.balance_by_scalars] == ["gs64"]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [({"system": "nope"}, "undefined system: nope"), ({"runs": "x"}, "runs")],
+)
+def test_load_study_rejects_bad_models(fm_layout, change, message):
+    path = fm_layout / "study.yaml"
+    content = yaml.safe_load(path.read_text())
+    content["models"]["fm_test"].update(change)
+    _write_yaml(path, content)
+    with pytest.raises(ValueError, match=message):
+        r.load_study(path)
+
+
+def test_unknown_model_is_refused_with_the_available_names(
+    fm_layout, monkeypatch, capsys
+):
+    monkeypatch.setattr(sys, "argv", [*_argv(fm_layout, "predict"), "--model", "typo"])
+    with pytest.raises(SystemExit):
+        r.main()
+    assert "must be one of: fm_test" in capsys.readouterr().err
+
+
+def test_conformal_stages_get_the_predictions_and_the_chosen_settings(
+    fm_layout, monkeypatch
+):
+    commands = []
+    monkeypatch.setattr(r.subprocess, "run", lambda cmd, **_: commands.append(cmd))
+    options = ("--threads", "3", "--device", "cpu", "--conformal-settings", "own.yaml")
+    for stage in ("calibrate", "sufficiency"):
+        monkeypatch.setattr(sys, "argv", _argv(fm_layout, stage, *options))
+        r.main()
+
+    out = fm_layout / "outputs" / "2000-01-01/fm_test_run" / "eval_conformal"
+    dumps = {
+        flag: str(out / "predictions" / name / "rollout_tensors.pt")
+        for flag, name in (
+            ("--new", "new"),
+            ("--paper-valid", "paper_valid"),
+            ("--paper-test", "paper_test"),
+        )
+    }
+    shared = ["--out", str(out), "--threads", "3", "--device", "cpu"]
+    shared += ["--settings", "own.yaml"]
+    module = "autocast.scripts.conformal"
+    all_dumps = [part for item in dumps.items() for part in item]
+    assert [cmd[1:] for cmd in commands] == [
+        ["-m", f"{module}.calibrate", *all_dumps, *shared],
+        ["-m", f"{module}.sufficiency", "--new", dumps["--new"], *shared],
+    ]
+
+
+def test_preflight_predict_composes_and_reports_no_missing_files(fm_layout, study):
+    cfg = r.preflight_predict(study, fm_layout, "fm_test", [r.PredictionSet.PAPER_TEST])
 
     assert isinstance(cfg, DictConfig)
-    run = r.MODELS["fm_test"].run
+    run = study.models["fm_test"].run
     assert cfg.eval.checkpoint == str(fm_layout / "outputs" / run / "processor.ckpt")
     assert cfg.eval.dump_split == "test"
     assert cfg.eval.devices == 1
+    assert cfg.eval.n_members == 6
     # eval.checkpoint composing does not launch anything: no subprocess module used.
     assert cfg.logging.wandb.enabled is False
 
 
-def test_preflight_predict_covers_every_requested_set(fm_layout):
+def test_preflight_predict_covers_every_requested_set(fm_layout, study):
     # Should not raise for any of the three sets, individually or together.
     cfg = r.preflight_predict(
+        study,
         fm_layout,
         "fm_test",
         [r.PredictionSet.NEW, r.PredictionSet.PAPER_VALID, r.PredictionSet.PAPER_TEST],
@@ -122,31 +205,31 @@ def test_preflight_predict_covers_every_requested_set(fm_layout):
     assert cfg.eval.dump_split == "test"
 
 
-def test_preflight_predict_missing_checkpoint_raises_with_path(fm_layout):
-    run = r.MODELS["fm_test"].run
+def test_preflight_predict_missing_checkpoint_raises_with_path(fm_layout, study):
+    run = study.models["fm_test"].run
     ckpt = fm_layout / "outputs" / run / "processor.ckpt"
     ckpt.unlink()
 
     with pytest.raises(FileNotFoundError, match=re.escape(str(ckpt))):
-        r.preflight_predict(fm_layout, "fm_test", [r.PredictionSet.PAPER_TEST])
+        r.preflight_predict(study, fm_layout, "fm_test", [r.PredictionSet.PAPER_TEST])
 
 
-def test_preflight_predict_missing_dataset_split_raises_with_path(fm_layout):
-    paper_dataset = r.SYSTEMS["test_sys"].paper_dataset
+def test_preflight_predict_missing_dataset_split_raises_with_path(fm_layout, study):
+    paper_dataset = study.systems["test_sys"].paper_dataset
     missing = fm_layout / "datasets" / paper_dataset / "test" / "data.pt"
     missing.unlink()
 
     with pytest.raises(FileNotFoundError, match=re.escape(str(missing))):
-        r.preflight_predict(fm_layout, "fm_test", [r.PredictionSet.PAPER_TEST])
+        r.preflight_predict(study, fm_layout, "fm_test", [r.PredictionSet.PAPER_TEST])
 
 
-def test_preflight_predict_missing_autoencoder_checkpoint_raises(fm_layout):
-    ae_run = r.MODELS["fm_test"].autoencoder_run
+def test_preflight_predict_missing_autoencoder_checkpoint_raises(fm_layout, study):
+    ae_run = study.models["fm_test"].autoencoder_run
     ae_ckpt = fm_layout / "outputs" / ae_run / "autoencoder.ckpt"
     ae_ckpt.unlink()
 
     with pytest.raises(FileNotFoundError, match=re.escape(str(ae_ckpt))):
-        r.preflight_predict(fm_layout, "fm_test", [r.PredictionSet.PAPER_TEST])
+        r.preflight_predict(study, fm_layout, "fm_test", [r.PredictionSet.PAPER_TEST])
 
 
 def test_cfg_job_prints_composed_config_without_running_predict(
@@ -162,18 +245,7 @@ def test_cfg_job_prints_composed_config_without_running_predict(
     monkeypatch.setattr(
         sys,
         "argv",
-        [
-            "run_conformal_paper.py",
-            "--root",
-            str(fm_layout),
-            "predict",
-            "--model",
-            "fm_test",
-            "--set",
-            "paper_test",
-            "--cfg",
-            "job",
-        ],
+        _argv(fm_layout, "predict", "--set", "paper_test", "--cfg", "job"),
     )
 
     r.main()
@@ -189,18 +261,7 @@ def test_cfg_job_writes_to_preflight_cfg_out_env_var(fm_layout, monkeypatch, tmp
     monkeypatch.setattr(
         sys,
         "argv",
-        [
-            "run_conformal_paper.py",
-            "--root",
-            str(fm_layout),
-            "predict",
-            "--model",
-            "fm_test",
-            "--set",
-            "paper_test",
-            "--cfg",
-            "job",
-        ],
+        _argv(fm_layout, "predict", "--set", "paper_test", "--cfg", "job"),
     )
 
     r.main()
@@ -210,20 +271,7 @@ def test_cfg_job_writes_to_preflight_cfg_out_env_var(fm_layout, monkeypatch, tmp
 
 
 def test_cfg_job_refuses_non_predict_stage(fm_layout, monkeypatch):
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "run_conformal_paper.py",
-            "--root",
-            str(fm_layout),
-            "calibrate",
-            "--model",
-            "fm_test",
-            "--cfg",
-            "job",
-        ],
-    )
+    monkeypatch.setattr(sys, "argv", _argv(fm_layout, "calibrate", "--cfg", "job"))
 
     with pytest.raises(ValueError, match="predict stage"):
         r.main()
@@ -231,8 +279,6 @@ def test_cfg_job_refuses_non_predict_stage(fm_layout, monkeypatch):
 
 def test_max_traj_refuses_calibration_stages(fm_layout, monkeypatch):
     for stage in ("calibrate", "sufficiency"):
-        argv = ["run_conformal_paper.py", "--root", str(fm_layout), stage]
-        argv += ["--model", "fm_test", "--max-traj", "2"]
-        monkeypatch.setattr(sys, "argv", argv)
+        monkeypatch.setattr(sys, "argv", _argv(fm_layout, stage, "--max-traj", "2"))
         with pytest.raises(ValueError, match="smoke-test predictions"):
             r.main()

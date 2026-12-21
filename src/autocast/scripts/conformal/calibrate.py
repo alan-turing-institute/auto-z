@@ -25,13 +25,17 @@ Usage
     python -m autocast.scripts.conformal.calibrate \\
         --new new.pt --paper-valid paper_valid.pt --paper-test paper_test.pt \\
         --out eval_conformal/ [--balance-by-scalars] [--split-seed 20260709] \\
-        [--threads N]
+        [--settings settings.yaml] [--threads N]
+
+``--settings`` names a file like ``autocast/configs/conformal/paper.yaml``, the
+default (:mod:`autocast.scripts.conformal.settings`).
 """
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -40,24 +44,16 @@ from autouq.calibrators.conformal import Ensemble
 
 from autocast.scripts.conformal import writers
 from autocast.scripts.conformal.data import (
-    DEFAULT_BALANCED_CALIBRATION_PER_GROUP,
-    DEFAULT_BALANCED_TEST_PER_GROUP,
-    DEFAULT_SPLIT_SEED,
     CalibrationSource,
     PredictionDump,
     SplitIndices,
     TestSource,
-    balanced_split_by_scalars,
     build_manifest,
     default_device,
-    fixed_split,
     load_prediction_dump,
+    split_new_set,
 )
 from autocast.scripts.conformal.scoring import (
-    LEVELS,
-    NOMINAL_ALPHA,
-    NOMINAL_LEVEL,
-    WINDOWS,
     FittedMethod,
     Method,
     bootstrap_summary,
@@ -67,20 +63,15 @@ from autocast.scripts.conformal.scoring import (
     seeded_generator,
     spatial_mean_spread_skill,
 )
+from autocast.scripts.conformal.settings import (
+    DEFAULT_SETTINGS_PATH,
+    ConformalSettings,
+    ScoringSettings,
+    load_settings,
+)
 from autocast.types import Tensor, TensorBTSC, TensorBTSCM
 
-_LEVEL_INDEX = LEVELS.index(NOMINAL_LEVEL)
-
-#: Bootstrap draws for `summary.csv` error bars (`calibrate_full_cell.py`'s
-#: default).
-N_BOOTSTRAP = 200
-
-#: First/last-test-trajectory count kept in `sample_fields.pt`.
-N_SAMPLE_FIELD_TRAJECTORIES = 5
-
-_ALPHAS_FOR_LEVELS = [round(1.0 - level, 2) for level in LEVELS]
-
-#: How many of :data:`LEVELS` a single `.predict()` call requests at once
+#: How many coverage levels a single `.predict()` call requests at once
 #: (see :func:`_predict_intervals_chunked`). Both `EMOS.predict` and
 #: `Ensemble.predict` build every requested level's interval as several
 #: simultaneous full ``(B, T, H, W, C, n_alphas)`` tensors before returning
@@ -126,10 +117,10 @@ def _channel_names(n_channels: int) -> list[str]:
     return [f"channel_{index}" for index in range(n_channels)]
 
 
-def fit_raw(pred_test: Tensor) -> FittedMethod:
+def fit_raw(pred_test: Tensor, settings: ScoringSettings) -> FittedMethod:
     """Empirical ensemble-quantile intervals; the raw ensemble is its own sample."""
-    lower, upper = raw_interval_multi(pred_test, LEVELS)
-    return FittedMethod(Method.RAW, lower, upper, samples=pred_test)
+    lower, upper = raw_interval_multi(pred_test, settings.levels)
+    return FittedMethod(Method.RAW, lower, upper, pred_test, settings)
 
 
 #: Fitted-coefficient attributes of `autouq`'s `EMOS`, one entry per frame
@@ -200,8 +191,9 @@ def fit_emos(
     true_cal: Tensor,
     pred_cal: Tensor,
     pred_test: Tensor,
+    settings: ScoringSettings,
     *,
-    sample_seed: int = DEFAULT_SPLIT_SEED,
+    sample_seed: int,
 ) -> tuple[FittedMethod, EMOS]:
     """Fit `EMOS(per=TIME)` and evaluate it on the test set at every level.
 
@@ -214,24 +206,24 @@ def fit_emos(
     """
     emos = fit_emos_per_frame(true_cal, pred_cal)
     lower, upper = _predict_intervals_chunked(
-        emos.predict, pred_test, _ALPHAS_FOR_LEVELS
+        emos.predict, pred_test, settings.level_alphas
     )
     generator = seeded_generator(sample_seed, pred_test.device)
     samples = emos.sample(pred_test, n_members=pred_test.shape[-1], generator=generator)
-    fitted = FittedMethod(Method.EMOS, lower, upper, samples=samples)
+    fitted = FittedMethod(Method.EMOS, lower, upper, samples, settings)
     return fitted, emos
 
 
 def fit_conformal(
-    true_cal: Tensor, pred_cal: Tensor, pred_test: Tensor
+    true_cal: Tensor, pred_cal: Tensor, pred_test: Tensor, settings: ScoringSettings
 ) -> tuple[FittedMethod, Ensemble]:
     """Fit the per-pixel/frame/channel conformal `Ensemble(mode="std")` calibrator."""
     ensemble = Ensemble(mode="std")
     ensemble.calibrate(true_cal, pred_cal)
     lower, upper = _predict_intervals_chunked(
-        ensemble.predict, pred_test, _ALPHAS_FOR_LEVELS
+        ensemble.predict, pred_test, settings.level_alphas
     )
-    fitted = FittedMethod(Method.CONFORMAL, lower, upper, samples=None)
+    fitted = FittedMethod(Method.CONFORMAL, lower, upper, None, settings)
     return fitted, ensemble
 
 
@@ -268,7 +260,8 @@ def run_combination(
     pred_cal: Tensor,
     true_test: Tensor,
     pred_test: Tensor,
-    sample_seed: int = DEFAULT_SPLIT_SEED,
+    settings: ScoringSettings,
+    sample_seed: int,
 ) -> None:
     """Fit raw/EMOS/conformal and write one ``calib-X__test-Y/`` subtree.
 
@@ -277,7 +270,7 @@ def run_combination(
     reproduces every diagnostic exactly, not just the calibrated intervals.
 
     Fits and writes each method's outputs in turn, discarding that method's
-    ``(B, T, H, W, C, len(LEVELS))`` interval tensor (via ``del``) before
+    ``(B, T, H, W, C, n_levels)`` interval tensor (via ``del``) before
     moving to the next -- the dominant peak-memory cost, since it is ~19x a
     single-level interval. Measured empirically at H=W=8, C=3 (scaled to the
     real H=W=64 Navier-Stokes case):
@@ -291,35 +284,39 @@ def run_combination(
     coverage_by_method: dict[str, Tensor] = {}
     coverage_by_method_window: dict[str, dict[tuple[int, int], Tensor]] = {}
     summary_rows: list[dict[str, float | str]] = []
+    windows = settings.windows_within(true_test.shape[1])
+    n_boot = settings.n_bootstrap
 
     def record_coverage_maps(fitted: FittedMethod) -> None:
-        lower = fitted.lower[..., _LEVEL_INDEX]
-        upper = fitted.upper[..., _LEVEL_INDEX]
+        lower = fitted.lower[..., settings.nominal_index]
+        upper = fitted.upper[..., settings.nominal_index]
         method = fitted.method.value
         coverage_by_method[method] = coverage_map_slice(true_test, lower, upper)
         coverage_by_method_window[method] = coverage_map_by_window(
-            true_test, lower, upper
+            true_test, lower, upper, windows
         )
 
-    raw = fit_raw(pred_test)
+    raw = fit_raw(pred_test, settings)
     writers.write_method_outputs(out_dir / Method.RAW.value, raw, true_test)
     record_coverage_maps(raw)
     summary_rows.append(
         {
             "method": Method.RAW.value,
-            **bootstrap_summary(raw, true_test, n_boot=N_BOOTSTRAP, seed=sample_seed),
+            **bootstrap_summary(raw, true_test, n_boot=n_boot, seed=sample_seed),
         }
     )
-    del raw  # frees its (..., len(LEVELS)) bands; `pred_test` itself lives on
+    del raw  # frees its (..., n_levels) bands; `pred_test` itself lives on
 
-    emos_fitted, emos = fit_emos(true_cal, pred_cal, pred_test, sample_seed=sample_seed)
+    emos_fitted, emos = fit_emos(
+        true_cal, pred_cal, pred_test, settings, sample_seed=sample_seed
+    )
     writers.write_method_outputs(out_dir / Method.EMOS.value, emos_fitted, true_test)
     record_coverage_maps(emos_fitted)
     summary_rows.append(
         {
             "method": Method.EMOS.value,
             **bootstrap_summary(
-                emos_fitted, true_test, n_boot=N_BOOTSTRAP, seed=sample_seed + 1
+                emos_fitted, true_test, n_boot=n_boot, seed=sample_seed + 1
             ),
         }
     )
@@ -327,22 +324,22 @@ def run_combination(
         msg = "EMOS fit must produce ensemble samples."
         raise RuntimeError(msg)
     emos_samples = emos_fitted.samples  # kept alive past the `del` below
-    del emos_fitted  # frees its (..., len(LEVELS)) bands, not `emos_samples`
+    del emos_fitted  # frees its (..., n_levels) bands, not `emos_samples`
 
-    conformal_fitted, ensemble = fit_conformal(true_cal, pred_cal, pred_test)
+    conformal_fitted, ensemble = fit_conformal(true_cal, pred_cal, pred_test, settings)
     writers.write_method_outputs(
         out_dir / Method.CONFORMAL.value, conformal_fitted, true_test
     )
     record_coverage_maps(conformal_fitted)
     writers.write_bands(out_dir, conformal_fitted)
-    conformal_multiplier = ensemble.score_quantile(NOMINAL_ALPHA)
+    conformal_multiplier = ensemble.score_quantile(settings.alpha)
     summary_rows.append(
         {
             "method": Method.CONFORMAL.value,
             **bootstrap_summary(
                 conformal_fitted,
                 true_test,
-                n_boot=N_BOOTSTRAP,
+                n_boot=n_boot,
                 seed=sample_seed + 2,
             ),
         }
@@ -374,7 +371,7 @@ def run_combination(
         raw=pred_test,
         emos_indep=emos_samples,
         emos_ecc=ecc_samples,
-        n_trajectories=min(N_SAMPLE_FIELD_TRAJECTORIES, true_test.shape[0]),
+        n_trajectories=min(settings.n_sample_field_trajectories, true_test.shape[0]),
         leads=(0, true_test.shape[1] - 1),
     )
 
@@ -416,8 +413,8 @@ def calibrate(
     paper_valid_path: Path,
     paper_test_path: Path,
     out_dir: Path,
+    settings: ConformalSettings,
     balance_by_scalars: bool = False,
-    split_seed: int = DEFAULT_SPLIT_SEED,
     device: str | torch.device | None = None,
 ) -> None:
     """Run all four calibration-source x test-source combinations.
@@ -449,18 +446,12 @@ def calibrate(
     paper_valid_dump = load_prediction_dump(paper_valid_path)
     paper_test_dump = load_prediction_dump(paper_test_path)
 
-    if balance_by_scalars:
-        if new_dump.constant_scalars is None:
-            msg = "--balance-by-scalars requires constant_scalars in the new-set dump."
-            raise ValueError(msg)
-        new_split = balanced_split_by_scalars(
-            new_dump.constant_scalars,
-            n_calibration_per_group=DEFAULT_BALANCED_CALIBRATION_PER_GROUP,
-            n_test_per_group=DEFAULT_BALANCED_TEST_PER_GROUP,
-            seed=split_seed,
-        )
-    else:
-        new_split = fixed_split(new_dump.n_trajectories, seed=split_seed)
+    new_split = split_new_set(
+        new_dump,
+        settings.split,
+        alpha=min(settings.scoring.level_alphas),
+        balance_by_scalars=balance_by_scalars,
+    )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = build_manifest(
@@ -469,10 +460,7 @@ def calibrate(
         paper_test_dump=paper_test_dump,
         new_split=new_split,
         balanced_by_scalars=balance_by_scalars,
-        split_seed=split_seed,
-        alpha=NOMINAL_ALPHA,
-        levels=list(LEVELS),
-        windows=list(WINDOWS),
+        settings=settings,
         relative_to=out_dir,
     )
     writers.write_manifest(out_dir, manifest)
@@ -504,7 +492,8 @@ def calibrate(
                 pred_cal=pred_cal,
                 true_test=true_test,
                 pred_test=pred_test,
-                sample_seed=split_seed,
+                settings=settings.scoring,
+                sample_seed=settings.split.seed,
             )
 
 
@@ -534,7 +523,15 @@ def main() -> None:
         action="store_true",
         help="stratify the new-set split by distinct constant_scalars rows",
     )
-    parser.add_argument("--split-seed", type=int, default=DEFAULT_SPLIT_SEED)
+    parser.add_argument(
+        "--settings",
+        type=Path,
+        default=DEFAULT_SETTINGS_PATH,
+        help="settings file (default: the paper's)",
+    )
+    parser.add_argument(
+        "--split-seed", type=int, default=None, help="override the settings file's"
+    )
     parser.add_argument(
         "--threads", type=int, default=None, help="torch.set_num_threads"
     )
@@ -548,6 +545,10 @@ def main() -> None:
 
     if args.threads:
         torch.set_num_threads(args.threads)
+    settings = load_settings(args.settings)
+    if args.split_seed is not None:
+        split = replace(settings.split, seed=args.split_seed)
+        settings = replace(settings, split=split)
 
     calibrate(
         new_path=args.new,
@@ -555,8 +556,8 @@ def main() -> None:
         paper_test_path=args.paper_test,
         out_dir=args.out,
         device=args.device,
+        settings=settings,
         balance_by_scalars=args.balance_by_scalars,
-        split_seed=args.split_seed,
     )
 
 

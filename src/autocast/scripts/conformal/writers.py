@@ -8,6 +8,7 @@ without checking with the owner first.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,9 +17,6 @@ import pandas as pd
 import torch
 
 from autocast.scripts.conformal.scoring import (
-    LEVELS,
-    NOMINAL_ALPHA,
-    NOMINAL_LEVEL,
     FittedMethod,
     coverage_reliability_table,
     per_frame_coverage_calibration_error,
@@ -29,7 +27,6 @@ from autocast.scripts.conformal.scoring import (
     per_lead_winkler,
     rank_histogram_per_frame,
     window_row,
-    windows_within,
 )
 from autocast.types import TensorBTSC
 
@@ -49,7 +46,7 @@ def write_rollout_metrics_csv(
 ) -> None:
     """Write ``rollout_metrics.csv``: one row per window, paper format."""
     rows = []
-    for window in windows_within(true.shape[1]):
+    for window in fitted.settings.windows_within(true.shape[1]):
         row: dict[str, Any] = {
             "window": _paper_window_label(window),
             "batch_idx": _BATCH_IDX_ALL,
@@ -63,12 +60,12 @@ def write_rollout_coverage_window_csvs(
     out_dir: Path, fitted: FittedMethod, true: TensorBTSC
 ) -> None:
     """Write one ``rollout_coverage_window_<w>.csv`` per window."""
-    for start, end in windows_within(true.shape[1]):
+    for start, end in fitted.settings.windows_within(true.shape[1]):
         true_w = true[:, start:end]
         lower_w = fitted.lower[:, start:end]
         upper_w = fitted.upper[:, start:end]
         levels, observed_means, observed_channels = coverage_reliability_table(
-            true_w, lower_w, upper_w, LEVELS
+            true_w, lower_w, upper_w, fitted.settings.levels
         )
         data: dict[str, Any] = {
             "coverage_level": levels,
@@ -82,8 +79,10 @@ def write_rollout_coverage_window_csvs(
         )
 
 
-def per_level_coverage_rows(observed: np.ndarray) -> dict[str, np.ndarray]:
-    """Per-frame coverage at each of :data:`LEVELS`, averaged over channels.
+def per_level_coverage_rows(
+    observed: np.ndarray, levels: Sequence[float]
+) -> dict[str, np.ndarray]:
+    """Per-frame coverage at each of ``levels``, averaged over channels.
 
     Named ``coverage_<level>`` as in the eval's own
     ``rollout_metrics_per_timestep_channel_all.csv``
@@ -92,10 +91,12 @@ def per_level_coverage_rows(observed: np.ndarray) -> dict[str, np.ndarray]:
     Parameters
     ----------
     observed
-        Observed coverage, shape ``(T, C, len(LEVELS))``.
+        Observed coverage, shape ``(T, C, len(levels))``.
+    levels
+        Coverage levels matching the trailing axis of ``observed``.
     """
-    per_level = observed.mean(axis=1)  # (T, len(LEVELS))
-    return {f"coverage_{level}": per_level[:, i] for i, level in enumerate(LEVELS)}
+    per_level = observed.mean(axis=1)  # (T, len(levels))
+    return {f"coverage_{level}": per_level[:, i] for i, level in enumerate(levels)}
 
 
 def write_per_timestep_csv(
@@ -110,17 +111,19 @@ def write_per_timestep_csv(
     Raw/EMOS (``fitted.samples is not None``) additionally get an ``exkurt``
     row.
     """
-    level_index = LEVELS.index(NOMINAL_LEVEL)
+    settings = fitted.settings
     columns: dict[str, np.ndarray] = per_frame_member_metric_values(fitted, true)
     columns["winkler"] = per_lead_winkler(
         true,
-        fitted.lower[..., level_index],
-        fitted.upper[..., level_index],
-        NOMINAL_ALPHA,
+        fitted.lower[..., settings.nominal_index],
+        fitted.upper[..., settings.nominal_index],
+        settings.alpha,
     )
     observed = per_frame_observed_coverage(true, fitted.lower, fitted.upper)
-    columns["coverage"] = per_frame_coverage_calibration_error(observed, LEVELS)
-    columns.update(per_level_coverage_rows(observed))
+    columns["coverage"] = per_frame_coverage_calibration_error(
+        observed, settings.levels
+    )
+    columns.update(per_level_coverage_rows(observed, settings.levels))
     if fitted.samples is not None:
         columns["exkurt"] = per_frame_excess_kurtosis(true, fitted.samples)
 
@@ -195,12 +198,12 @@ def write_coverage_map(
 
 def write_bands(out_dir: Path, conformal: FittedMethod) -> None:
     """Write ``bands.pt``: conformal lower/upper bands at the nominal level."""
-    level_index = LEVELS.index(NOMINAL_LEVEL)
+    nominal = conformal.settings.nominal_index
     torch.save(
         {
-            "alpha": NOMINAL_ALPHA,
-            "lower": conformal.lower[..., level_index].float().cpu(),
-            "upper": conformal.upper[..., level_index].float().cpu(),
+            "alpha": conformal.settings.alpha,
+            "lower": conformal.lower[..., nominal].float().cpu(),
+            "upper": conformal.upper[..., nominal].float().cpu(),
         },
         out_dir / "bands.pt",
     )
@@ -328,6 +331,10 @@ def write_readme(out_dir: Path, manifest: dict[str, Any]) -> None:
         else "at random"
     )
     level = round(100 * (1 - manifest["alpha"]))
+    lowest, highest = manifest["levels"][0], manifest["levels"][-1]
+    n_levels = len(manifest["levels"])
+    level_range = f"from {100 * lowest:.0f}% to {100 * highest:.0f}%"
+    level_rows = f"`coverage_{lowest}` to `coverage_{highest}`"
     windows = ", ".join(_paper_window_label(tuple(w)) for w in manifest["windows"])
     in_a_window = {f for start, end in manifest["windows"] for f in range(start, end)}
     last_end = max(end for _, end in manifest["windows"])
@@ -387,8 +394,8 @@ Each holds three methods:
 
 In each method folder: `rollout_metrics.csv` (scores per forecast window, in the
 paper's format), `rollout_coverage_window_<window>.csv` (coverage at each
-nominal level from 5% to 95%), `rollout_metrics_per_timestep_channel_all.csv`
-(the same scores frame by frame, plus rows `coverage_0.05` to `coverage_0.95`:
+nominal level {level_range}), `rollout_metrics_per_timestep_channel_all.csv`
+(the same scores frame by frame, plus rows {level_rows}:
 the coverage at each nominal level and frame, averaged over channels, named as in
 the eval's own file), `per_frame_ingredients.csv` (per-frame sums
 from which any window's scores can be rebuilt exactly) and, for `raw/` and
@@ -396,7 +403,7 @@ from which any window's scores can be rebuilt exactly) and, for `raw/` and
 `rollout_metrics.csv`, the `coverage` column of the first file, and the `coverage`
 row of the third, is the coverage error, not the coverage itself: the gap between
 observed and nominal coverage, taken at each frame, level and channel and then
-averaged over the window's frames, the 19 levels and the channels. The {level}%
+averaged over the window's frames, the {n_levels} levels and the channels. The {level}%
 coverage is also in `summary.csv` and `per_frame_ingredients.csv`.
 
 Next to them: `summary.csv` (headline scores at the {level}% level over the

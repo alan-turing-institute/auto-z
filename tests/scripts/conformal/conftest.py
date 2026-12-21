@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+
 import torch
+from omegaconf import OmegaConf
+
+from autocast.scripts.conformal.settings import ConformalSettings, load_settings
+
+PAPER_SETTINGS = load_settings()
 
 
 def make_synthetic_dump(
@@ -61,6 +68,11 @@ def make_grouped_dump(
     group_ids = torch.arange(n_groups).repeat_interleave(n_per_group)
     dump["constant_scalars"] = group_ids.float().unsqueeze(-1)
     return dump
+
+
+def save_settings(settings: ConformalSettings, path) -> None:
+    """Write ``settings`` as a file ``--settings`` accepts."""
+    OmegaConf.save(OmegaConf.create(asdict(settings)), path)
 
 
 def save_dump(dump: dict, path) -> None:
