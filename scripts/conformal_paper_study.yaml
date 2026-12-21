@@ -1,0 +1,78 @@
+# The models, datasets and checkpoints of the paper's conformal-prediction study.
+# Read by run_conformal_paper.py; choose another file with --study. Paths are relative
+# to --root: runs under outputs/, datasets under datasets/.
+
+# The paper's evaluation ensemble size.
+n_members: 10
+
+# Absolute path prefixes in the paper's saved configs. After a config is rebuilt for
+# --root, none of them may remain unless --root is one of them.
+saved_config_prefixes:
+  - /lus/lfs1aip2/projects/u6eo/autocast
+  - /projects/u6eo/autocast
+  - /home/u6eo/
+
+# PDE systems: the paper dataset and the new simulated set.
+systems:
+  ad64:
+    paper_dataset: advection_diffusion_2ba25b9
+    new_dataset: fresh_oos_20260713/ad64
+  cns64:
+    paper_dataset: conditioned_navier_stokes_2d_5e1f575
+    new_dataset: fresh_oos_20260713/cns64
+  gpe64:
+    paper_dataset: gpe/laser_only_wake_5b51eac
+    new_dataset: fresh_oos_20260713/gpe64
+  gs64:
+    paper_dataset: gray_scott_68b0669
+    new_dataset: fresh_oos_20260922/gs64
+    # The new set spans the paper's six patterns and is split evenly across them.
+    balance_by_scalars: true
+
+# Checkpoints, and the eval run that produced each one's paper results. The
+# flow-matching models forecast in the latent space of an autoencoder run.
+models:
+  crps_ad64:
+    system: ad64
+    run: 2026-04-24/crps_ad64_vit_azula_large_bed4611_da01a04
+    checkpoint: autocast/h1pfa9dx/checkpoints/best-multiwinkler-from0p25-0477-0.0001.ckpt
+    paper_eval_dir: eval_best_multiwinkler_from0p25
+  crps_cns64:
+    system: cns64
+    run: 2026-04-24/crps_cns64_vit_azula_large_bed4611_c99f534
+    checkpoint: autocast/g3oxmc8x/checkpoints/best-multiwinkler-from0p25-0314-0.0063.ckpt
+    paper_eval_dir: eval_best_multiwinkler_from0p25
+  crps_gpe64:
+    system: gpe64
+    run: 2026-04-24/crps_gpe64_vit_azula_large_bed4611_e0a6df5
+    checkpoint: autocast/9nqjv37c/checkpoints/best-multiwinkler-from0p25-0131-0.0040.ckpt
+    paper_eval_dir: eval_best_multiwinkler_from0p25
+  crps_gs64:
+    system: gs64
+    run: 2026-04-24/crps_gs64_vit_azula_large_bed4611_828a161
+    checkpoint: autocast/7p2z13p6/checkpoints/best-multiwinkler-from0p25-0382-0.0006.ckpt
+    paper_eval_dir: eval_best_multiwinkler_from0p25
+  fm_ad64:
+    system: ad64
+    run: 2026-04-20/diff_ad64_flow_matching_vit_09490da_dae1382
+    checkpoint: processor.ckpt
+    paper_eval_dir: eval
+    autoencoder_run: 2026-04-17/ae_ad64_3a7999b_1a1e300
+  fm_cns64:
+    system: cns64
+    run: 2026-04-20/diff_cns64_flow_matching_vit_09490da_636fcc3
+    checkpoint: processor.ckpt
+    paper_eval_dir: eval
+    autoencoder_run: 2026-04-17/ae_cns64_3a7999b_b9c29f8
+  fm_gpe64:
+    system: gpe64
+    run: 2026-04-20/diff_gpe64_flow_matching_vit_09490da_47bf39a
+    checkpoint: processor.ckpt
+    paper_eval_dir: eval
+    autoencoder_run: 2026-04-17/ae_gpe64_3a7999b_31e1c9f
+  fm_gs64:
+    system: gs64
+    run: 2026-04-20/diff_gs64_flow_matching_vit_09490da_7e9e331
+    checkpoint: processor.ckpt
+    paper_eval_dir: eval
+    autoencoder_run: 2026-04-17/ae_gs64_3a7999b_ed36b8e

@@ -6,6 +6,9 @@ model, laid out as described in :mod:`autocast.scripts.conformal.calibrate`.
 
 Module map
 ----------
+- :mod:`autocast.scripts.conformal.settings` -- the study's settings (levels,
+  windows, split, sweep), read from ``autocast/configs/conformal/paper.yaml``
+  unless ``--settings`` names another file.
 - :mod:`autocast.scripts.conformal.data` -- loading eval-dump prediction
   files, the fixed/balanced calibration-test trajectory splits, and the run
   manifest.

@@ -19,7 +19,9 @@ Three stages, run per model:
 
 Every path is relative to ``--root``, a directory laid out like the Isambard project
 area (``outputs/`` and ``datasets/``), so the same script runs on the cluster or on a
-local mirror.
+local mirror. The models, datasets and checkpoints are listed in
+``conformal_paper_study.yaml`` beside this script (``--study``); the levels, windows and
+split sizes in ``autocast/configs/conformal/paper.yaml`` (``--conformal-settings``).
 
 Examples:
 --------
@@ -40,19 +42,13 @@ import sys
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
 
-# Absolute path prefixes that appear in the paper's saved configs. After the config is
-# rebuilt for ``--root``, none of them may remain unless ``--root`` is one of them.
-ISAMBARD_PREFIXES = (
-    "/lus/lfs1aip2/projects/u6eo/autocast",
-    "/projects/u6eo/autocast",
-    "/home/u6eo/",
-)
+DEFAULT_STUDY_PATH = Path(__file__).resolve().with_name("conformal_paper_study.yaml")
 EVAL_CONFIG_NAME = "eval_config"
 PREDICTIONS_FILE = "rollout_tensors.pt"
-N_MEMBERS = 10  # the paper's evaluation ensemble size
 
 
 class PredictionSet(StrEnum):
@@ -104,72 +100,34 @@ class Model:
     autoencoder_run: str | None = None
 
 
-SYSTEMS = {
-    "ad64": System("advection_diffusion_2ba25b9", "fresh_oos_20260713/ad64"),
-    "cns64": System("conditioned_navier_stokes_2d_5e1f575", "fresh_oos_20260713/cns64"),
-    "gpe64": System("gpe/laser_only_wake_5b51eac", "fresh_oos_20260713/gpe64"),
-    # The Gray-Scott new set spans the paper's six patterns and is split evenly
-    # across them.
-    "gs64": System(
-        "gray_scott_68b0669", "fresh_oos_20260922/gs64", balance_by_scalars=True
-    ),
-}
+@dataclass(frozen=True)
+class Study:
+    """The checkpoints and datasets a study covers, from its YAML file."""
 
-_CRPS_CKPT = "autocast/{wandb}/checkpoints/best-multiwinkler-from0p25-{tail}.ckpt"
-MODELS = {
-    "crps_ad64": Model(
-        "ad64",
-        "2026-04-24/crps_ad64_vit_azula_large_bed4611_da01a04",
-        _CRPS_CKPT.format(wandb="h1pfa9dx", tail="0477-0.0001"),
-        "eval_best_multiwinkler_from0p25",
-    ),
-    "crps_cns64": Model(
-        "cns64",
-        "2026-04-24/crps_cns64_vit_azula_large_bed4611_c99f534",
-        _CRPS_CKPT.format(wandb="g3oxmc8x", tail="0314-0.0063"),
-        "eval_best_multiwinkler_from0p25",
-    ),
-    "crps_gpe64": Model(
-        "gpe64",
-        "2026-04-24/crps_gpe64_vit_azula_large_bed4611_e0a6df5",
-        _CRPS_CKPT.format(wandb="9nqjv37c", tail="0131-0.0040"),
-        "eval_best_multiwinkler_from0p25",
-    ),
-    "crps_gs64": Model(
-        "gs64",
-        "2026-04-24/crps_gs64_vit_azula_large_bed4611_828a161",
-        _CRPS_CKPT.format(wandb="7p2z13p6", tail="0382-0.0006"),
-        "eval_best_multiwinkler_from0p25",
-    ),
-    "fm_ad64": Model(
-        "ad64",
-        "2026-04-20/diff_ad64_flow_matching_vit_09490da_dae1382",
-        "processor.ckpt",
-        "eval",
-        "2026-04-17/ae_ad64_3a7999b_1a1e300",
-    ),
-    "fm_cns64": Model(
-        "cns64",
-        "2026-04-20/diff_cns64_flow_matching_vit_09490da_636fcc3",
-        "processor.ckpt",
-        "eval",
-        "2026-04-17/ae_cns64_3a7999b_b9c29f8",
-    ),
-    "fm_gpe64": Model(
-        "gpe64",
-        "2026-04-20/diff_gpe64_flow_matching_vit_09490da_47bf39a",
-        "processor.ckpt",
-        "eval",
-        "2026-04-17/ae_gpe64_3a7999b_31e1c9f",
-    ),
-    "fm_gs64": Model(
-        "gs64",
-        "2026-04-20/diff_gs64_flow_matching_vit_09490da_7e9e331",
-        "processor.ckpt",
-        "eval",
-        "2026-04-17/ae_gs64_3a7999b_ed36b8e",
-    ),
-}
+    n_members: int
+    saved_config_prefixes: tuple[str, ...]
+    systems: dict[str, System]
+    models: dict[str, Model]
+
+    def __post_init__(self) -> None:
+        """Reject a model whose system is not defined."""
+        for name, model in self.models.items():
+            if model.system not in self.systems:
+                msg = f"model {name} names an undefined system: {model.system}"
+                raise ValueError(msg)
+
+
+def load_study(path: Path) -> Study:
+    """Read a study file; unknown and missing keys are errors."""
+    raw: Any = OmegaConf.to_container(OmegaConf.load(path))
+    try:
+        raw["saved_config_prefixes"] = tuple(raw["saved_config_prefixes"])
+        raw["systems"] = {k: System(**v) for k, v in raw["systems"].items()}
+        raw["models"] = {k: Model(**v) for k, v in raw["models"].items()}
+        return Study(**raw)
+    except (KeyError, TypeError, ValueError) as error:
+        msg = f"Invalid study file {path}: {error}"
+        raise ValueError(msg) from error
 
 
 def _load_config(path: Path) -> DictConfig:
@@ -180,8 +138,7 @@ def _load_config(path: Path) -> DictConfig:
     return cfg
 
 
-def _dataset_path(root: Path, model: Model, pred_set: PredictionSet) -> Path:
-    system = SYSTEMS[model.system]
+def _dataset_path(root: Path, system: System, pred_set: PredictionSet) -> Path:
     name = system.new_dataset if pred_set is PredictionSet.NEW else system.paper_dataset
     return root / "datasets" / name
 
@@ -193,7 +150,9 @@ def _dump_split(pred_set: PredictionSet) -> DumpSplit:
     return DumpSplit.TEST
 
 
-def _datamodule(root: Path, model: Model, pred_set: PredictionSet) -> DictConfig:
+def _datamodule(
+    root: Path, model: Model, system: System, pred_set: PredictionSet
+) -> DictConfig:
     """Raw-field datamodule for a run, pointed at the requested trajectories.
 
     CRPS models already evaluate on raw fields, so their paper datamodule is reused.
@@ -218,14 +177,14 @@ def _datamodule(root: Path, model: Model, pred_set: PredictionSet) -> DictConfig
         node = ae.datamodule
         node.autoencoder_mode = False
         node.full_trajectory_mode = False
-    paper_stats = root / "datasets" / SYSTEMS[model.system].paper_dataset / "stats.yml"
-    node.data_path = str(_dataset_path(root, model, pred_set))
+    paper_stats = root / "datasets" / system.paper_dataset / "stats.yml"
+    node.data_path = str(_dataset_path(root, system, pred_set))
     # Always normalize with the paper dataset's training statistics.
     node.normalization_path = str(paper_stats)
     return node
 
 
-def _find_isambard_paths(cfg: DictConfig) -> list[str]:
+def _find_saved_paths(cfg: DictConfig, prefixes: tuple[str, ...]) -> list[str]:
     container = OmegaConf.to_container(cfg, resolve=False)
     found: list[str] = []
 
@@ -236,7 +195,7 @@ def _find_isambard_paths(cfg: DictConfig) -> list[str]:
         elif isinstance(value, list):
             for i, v in enumerate(value):
                 walk(v, f"{key}[{i}]")
-        elif isinstance(value, str) and value.startswith(ISAMBARD_PREFIXES):
+        elif isinstance(value, str) and value.startswith(prefixes):
             found.append(f"{key}={value}")
 
     walk(container, "")
@@ -244,6 +203,7 @@ def _find_isambard_paths(cfg: DictConfig) -> list[str]:
 
 
 def build_eval_config(
+    study: Study,
     root: Path,
     model: Model,
     pred_set: PredictionSet,
@@ -254,14 +214,14 @@ def build_eval_config(
     """Build the eval config that saves ``model``'s predictions on ``pred_set``."""
     run_dir = root / "outputs" / model.run
     cfg = _load_config(run_dir / model.paper_eval_dir / "resolved_eval_config.yaml")
-    cfg.datamodule = _datamodule(root, model, pred_set)
+    cfg.datamodule = _datamodule(root, model, study.systems[model.system], pred_set)
     if model.autoencoder_run is not None:
         cfg.autoencoder_checkpoint = str(
             root / "outputs" / model.autoencoder_run / "autoencoder.ckpt"
         )
     ev = cfg.eval
     ev.checkpoint = str(run_dir / model.checkpoint)
-    ev.n_members = N_MEMBERS
+    ev.n_members = study.n_members
     if batch_size is not None:
         ev.batch_size = batch_size
     ev.devices = 1
@@ -281,10 +241,11 @@ def build_eval_config(
     ev.dump_max_traj = max_traj
     cfg.logging.wandb.enabled = False
 
-    if not str(root).startswith(ISAMBARD_PREFIXES):
-        leftovers = _find_isambard_paths(cfg)
+    prefixes = study.saved_config_prefixes
+    if not str(root).startswith(prefixes):
+        leftovers = _find_saved_paths(cfg, prefixes)
         if leftovers:
-            msg = f"config still points at Isambard paths: {leftovers}"
+            msg = f"config still points at the saved configs' paths: {leftovers}"
             raise ValueError(msg)
     return cfg
 
@@ -300,7 +261,7 @@ def _dataset_split_files(dataset_dir: Path) -> list[Path]:
 
 
 def preflight_predict(
-    root: Path, key: str, pred_sets: list[PredictionSet]
+    study: Study, root: Path, key: str, pred_sets: list[PredictionSet]
 ) -> DictConfig:
     """Validate every artefact a real ``predict`` run would open, without running it.
 
@@ -319,7 +280,7 @@ def preflight_predict(
     see ``encoder_processor_decoder.py``) -- is identical across sets for one
     model, so any one of them is representative for the gate's GPU-count check.
     """
-    model = MODELS[key]
+    model = study.models[key]
     run_dir = root / "outputs" / model.run
     missing: list[Path] = []
 
@@ -333,10 +294,10 @@ def preflight_predict(
 
     cfg: DictConfig | None = None
     for pred_set in pred_sets:
-        dataset_dir = _dataset_path(root, model, pred_set)
+        dataset_dir = _dataset_path(root, study.systems[model.system], pred_set)
         missing.extend(f for f in _dataset_split_files(dataset_dir) if not f.is_file())
         out_dir = run_dir / "eval_conformal" / "predictions" / str(pred_set)
-        cfg = build_eval_config(root, model, pred_set, out_dir, max_traj=None)
+        cfg = build_eval_config(study, root, model, pred_set, out_dir, max_traj=None)
 
     if missing:
         listed = "\n  ".join(str(path) for path in missing)
@@ -349,6 +310,7 @@ def preflight_predict(
 
 
 def predict(
+    study: Study,
     root: Path,
     key: str,
     pred_set: PredictionSet,
@@ -356,11 +318,11 @@ def predict(
     batch_size: int | None = None,
 ) -> Path:
     """Save one model's predictions on one set; return the output directory."""
-    model = MODELS[key]
+    model = study.models[key]
     subdir = str(pred_set) if max_traj is None else f"{pred_set}_smoke{max_traj}"
     out_dir = root / "outputs" / model.run / "eval_conformal" / "predictions" / subdir
     out_dir.mkdir(parents=True, exist_ok=True)
-    cfg = build_eval_config(root, model, pred_set, out_dir, max_traj, batch_size)
+    cfg = build_eval_config(study, root, model, pred_set, out_dir, max_traj, batch_size)
     OmegaConf.save(cfg, out_dir / f"{EVAL_CONFIG_NAME}.yaml")
     cmd = [
         sys.executable,
@@ -389,53 +351,43 @@ def _predictions(root: Path, model: Model, pred_set: PredictionSet) -> Path:
     )
 
 
-def calibrate(root: Path, key: str, threads: int, device: str) -> None:
+def _run_conformal(
+    module: str,
+    inputs: dict[str, PredictionSet],
+    study: Study,
+    root: Path,
+    key: str,
+    options: list[str],
+) -> None:
+    """Run one ``autocast.scripts.conformal`` command on a model's predictions."""
+    model = study.models[key]
+    cmd = [sys.executable, "-m", f"autocast.scripts.conformal.{module}"]
+    for flag, pred_set in inputs.items():
+        cmd += [flag, str(_predictions(root, model, pred_set))]
+    cmd += ["--out", str(root / "outputs" / model.run / "eval_conformal"), *options]
+    if study.systems[model.system].balance_by_scalars:
+        cmd.append("--balance-by-scalars")
+    print(f"[{key}] {' '.join(cmd)}", flush=True)
+    subprocess.run(cmd, check=True)
+
+
+def calibrate(study: Study, root: Path, key: str, options: list[str]) -> None:
     """Calibrate and score all four calibration/test combinations for one model."""
-    model = MODELS[key]
-    cmd = [
-        sys.executable,
-        "-m",
-        "autocast.scripts.conformal.calibrate",
-        "--new",
-        str(_predictions(root, model, PredictionSet.NEW)),
-        "--paper-valid",
-        str(_predictions(root, model, PredictionSet.PAPER_VALID)),
-        "--paper-test",
-        str(_predictions(root, model, PredictionSet.PAPER_TEST)),
-        "--out",
-        str(root / "outputs" / model.run / "eval_conformal"),
-        "--threads",
-        str(threads),
-        "--device",
-        device,
-    ]
-    if SYSTEMS[model.system].balance_by_scalars:
-        cmd.append("--balance-by-scalars")
-    print(f"[{key}] {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, check=True)
+    inputs = {
+        "--new": PredictionSet.NEW,
+        "--paper-valid": PredictionSet.PAPER_VALID,
+        "--paper-test": PredictionSet.PAPER_TEST,
+    }
+    _run_conformal("calibrate", inputs, study, root, key, options)
 
 
-def sufficiency(root: Path, key: str, threads: int, device: str) -> None:
-    """Run the calibration-set-size sweep for one model."""
-    model = MODELS[key]
-    cmd = [
-        sys.executable,
-        "-m",
-        "autocast.scripts.conformal.sufficiency",
-        "--new",
-        str(_predictions(root, model, PredictionSet.NEW)),
-        "--out",
-        # The sweep writes its own data_sufficiency/ folder inside --out.
-        str(root / "outputs" / model.run / "eval_conformal"),
-        "--threads",
-        str(threads),
-        "--device",
-        device,
-    ]
-    if SYSTEMS[model.system].balance_by_scalars:
-        cmd.append("--balance-by-scalars")
-    print(f"[{key}] {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, check=True)
+def sufficiency(study: Study, root: Path, key: str, options: list[str]) -> None:
+    """Run the calibration-set-size sweep for one model.
+
+    The sweep writes its own ``data_sufficiency/`` folder inside ``--out``.
+    """
+    inputs = {"--new": PredictionSet.NEW}
+    _run_conformal("sufficiency", inputs, study, root, key, options)
 
 
 def main() -> None:
@@ -445,7 +397,20 @@ def main() -> None:
     )
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("stage", choices=[s.value for s in Stage])
-    parser.add_argument("--model", choices=sorted(MODELS), required=True)
+    parser.add_argument("--model", required=True, help="a model named in --study")
+    parser.add_argument(
+        "--study",
+        type=Path,
+        default=DEFAULT_STUDY_PATH,
+        help="YAML file of models, datasets and checkpoints (default: the paper's)",
+    )
+    parser.add_argument(
+        "--conformal-settings",
+        type=Path,
+        default=None,
+        help="settings file for the calibrate and sufficiency stages "
+        "(default: the paper's)",
+    )
     parser.add_argument(
         "--set",
         dest="pred_sets",
@@ -483,6 +448,9 @@ def main() -> None:
         ),
     )
     args = parser.parse_args()
+    study = load_study(args.study)
+    if args.model not in study.models:
+        parser.error(f"--model must be one of: {', '.join(sorted(study.models))}")
 
     stage = Stage(args.stage)
     if args.max_traj is not None and stage in (Stage.CALIBRATE, Stage.SUFFICIENCY):
@@ -493,7 +461,7 @@ def main() -> None:
         if stage is not Stage.PREDICT:
             msg = "--cfg job is only implemented for the predict stage"
             raise ValueError(msg)
-        cfg = preflight_predict(args.root, args.model, pred_sets)
+        cfg = preflight_predict(study, args.root, args.model, pred_sets)
         text = OmegaConf.to_yaml(cfg)
         print(text, end="")
         cfg_out = os.environ.get("AUTOCAST_PREFLIGHT_CFG_OUT")
@@ -502,13 +470,18 @@ def main() -> None:
         return
     if stage in (Stage.PREDICT, Stage.ALL):
         for pred_set in pred_sets:
-            predict(args.root, args.model, pred_set, args.max_traj, args.batch_size)
+            predict(
+                study, args.root, args.model, pred_set, args.max_traj, args.batch_size
+            )
     if args.max_traj is not None:
         return
+    options = ["--threads", str(args.threads), "--device", args.device]
+    if args.conformal_settings is not None:
+        options += ["--settings", str(args.conformal_settings)]
     if stage in (Stage.CALIBRATE, Stage.ALL):
-        calibrate(args.root, args.model, args.threads, args.device)
+        calibrate(study, args.root, args.model, options)
     if stage in (Stage.SUFFICIENCY, Stage.ALL):
-        sufficiency(args.root, args.model, args.threads, args.device)
+        sufficiency(study, args.root, args.model, options)
 
 
 if __name__ == "__main__":

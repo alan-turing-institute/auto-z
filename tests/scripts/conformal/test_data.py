@@ -1,49 +1,74 @@
 import pickle
+from dataclasses import replace
 
 import pytest
 import torch
+from autouq.calibrators.conformal import Ensemble
 
 from autocast.scripts.conformal import data
+from autocast.scripts.conformal.settings import conformal_min_calibration
 
-from .conftest import make_grouped_dump
+from .conftest import PAPER_SETTINGS, make_grouped_dump, make_synthetic_dump, save_dump
+
+SPLIT = PAPER_SETTINGS.split
+BALANCED = {
+    "n_calibration_per_group": SPLIT.balanced_calibration_per_group,
+    "n_test_per_group": SPLIT.balanced_test_per_group,
+    "seed": SPLIT.seed,
+}
 
 
-def test_fixed_split_reproduces_expected_permutation():
+@pytest.mark.parametrize("alpha", [0.05, 0.1, 0.2])
+def test_conformal_min_calibration_is_the_smallest_autouq_accepts(alpha):
+    smallest = conformal_min_calibration(alpha)
+    dump = make_synthetic_dump(b_total=smallest, n_frames=1)
+    ensemble = Ensemble(mode="std")
+    ensemble.calibrate(dump["trues"], dump["preds"])
+    ensemble.score_quantile(alpha)
+
+    ensemble.calibrate(dump["trues"][1:], dump["preds"][1:])
+    with pytest.raises(ValueError, match="too small"):
+        ensemble.score_quantile(alpha)
+
+
+def test_split_new_set_reproduces_expected_permutation(tmp_path):
     """Same seed, same `torch.randperm` -> same split (July's algorithm)."""
-    b_total = 150
-    generator = torch.Generator().manual_seed(data.DEFAULT_SPLIT_SEED)
+    b_total, test_size = 150, 50
+    generator = torch.Generator().manual_seed(20260709)
     expected_perm = torch.randperm(b_total, generator=generator)
-    expected_test = expected_perm[: data.DEFAULT_TEST_SIZE]
-    expected_calibration = expected_perm[data.DEFAULT_TEST_SIZE :]
+    expected_test = expected_perm[:test_size]
+    expected_calibration = expected_perm[test_size:]
 
-    split = data.fixed_split(b_total)
+    save_dump(make_synthetic_dump(b_total=b_total, n_frames=1), tmp_path / "new.pt")
+    new_dump = data.load_prediction_dump(tmp_path / "new.pt")
+    split = data.split_new_set(new_dump, SPLIT, alpha=0.1, balance_by_scalars=False)
 
     assert torch.equal(split.test, expected_test)
     assert torch.equal(split.calibration, expected_calibration)
-    assert split.test.shape[0] == data.DEFAULT_TEST_SIZE
-    assert split.calibration.shape[0] == b_total - data.DEFAULT_TEST_SIZE
+    assert split.test.shape[0] == test_size
+    assert split.calibration.shape[0] == b_total - test_size
 
 
 def test_fixed_split_disjoint_and_covers_range():
-    split = data.fixed_split(30, test_size=10)
+    split = data.fixed_split(30, test_size=10, seed=0, min_calibration=9)
     combined = torch.cat([split.calibration, split.test]).sort().values
     assert torch.equal(combined, torch.arange(30))
 
 
 def test_fixed_split_clamps_test_size_to_respect_min_calibration():
-    split = data.fixed_split(15, test_size=50, min_calibration=9)
+    split = data.fixed_split(15, test_size=50, seed=0, min_calibration=9)
     assert split.calibration.shape[0] == 9
     assert split.test.shape[0] == 6
 
 
 def test_fixed_split_raises_when_too_small():
     with pytest.raises(ValueError, match="too small"):
-        data.fixed_split(9, test_size=50, min_calibration=9)
+        data.fixed_split(9, test_size=50, seed=0, min_calibration=9)
 
 
 def test_fixed_split_is_deterministic_across_calls():
-    first = data.fixed_split(50, test_size=15, seed=123)
-    second = data.fixed_split(50, test_size=15, seed=123)
+    first = data.fixed_split(50, test_size=15, seed=123, min_calibration=9)
+    second = data.fixed_split(50, test_size=15, seed=123, min_calibration=9)
     assert torch.equal(first.calibration, second.calibration)
     assert torch.equal(first.test, second.test)
 
@@ -53,7 +78,7 @@ def test_balanced_split_by_scalars_gives_expected_counts():
     group_ids = torch.arange(n_groups).repeat_interleave(n_per_group)
     constant_scalars = group_ids.float().unsqueeze(-1)
 
-    split = data.balanced_split_by_scalars(constant_scalars)
+    split = data.balanced_split_by_scalars(constant_scalars, **BALANCED)
 
     assert split.calibration.shape[0] == n_groups * 17
     assert split.test.shape[0] == n_groups * 8
@@ -70,21 +95,21 @@ def test_balanced_split_by_scalars_gives_expected_counts():
 def test_balanced_split_raises_when_group_too_small():
     constant_scalars = torch.zeros(20, 1)  # one group, 20 members, need 25
     with pytest.raises(ValueError, match="need >="):
-        data.balanced_split_by_scalars(constant_scalars)
+        data.balanced_split_by_scalars(constant_scalars, **BALANCED)
 
 
 def test_balanced_split_is_deterministic_across_calls():
     dump = make_grouped_dump(seed=1)
-    first = data.balanced_split_by_scalars(dump["constant_scalars"])
-    second = data.balanced_split_by_scalars(dump["constant_scalars"])
+    first = data.balanced_split_by_scalars(dump["constant_scalars"], **BALANCED)
+    second = data.balanced_split_by_scalars(dump["constant_scalars"], **BALANCED)
     assert torch.equal(first.calibration, second.calibration)
     assert torch.equal(first.test, second.test)
 
 
 def test_draw_calibration_subset_reproducible_and_sized():
     pool_idx = torch.arange(100)
-    first = data.draw_calibration_subset(pool_idx, k=20, draw_idx=3)
-    second = data.draw_calibration_subset(pool_idx, k=20, draw_idx=3)
+    first = data.draw_calibration_subset(pool_idx, k=20, draw_idx=3, seed0=1)
+    second = data.draw_calibration_subset(pool_idx, k=20, draw_idx=3, seed0=1)
     assert torch.equal(first, second)
     assert first.shape[0] == 20
     assert set(first.tolist()).issubset(set(pool_idx.tolist()))
@@ -92,15 +117,15 @@ def test_draw_calibration_subset_reproducible_and_sized():
 
 def test_draw_calibration_subset_different_draws_differ():
     pool_idx = torch.arange(100)
-    draw0 = data.draw_calibration_subset(pool_idx, k=20, draw_idx=0)
-    draw1 = data.draw_calibration_subset(pool_idx, k=20, draw_idx=1)
+    draw0 = data.draw_calibration_subset(pool_idx, k=20, draw_idx=0, seed0=1)
+    draw1 = data.draw_calibration_subset(pool_idx, k=20, draw_idx=1, seed0=1)
     assert not torch.equal(draw0, draw1)
 
 
 def test_draw_calibration_subset_raises_when_k_too_large():
     pool_idx = torch.arange(10)
     with pytest.raises(ValueError, match="exceeds calibration-pool size"):
-        data.draw_calibration_subset(pool_idx, k=20, draw_idx=0)
+        data.draw_calibration_subset(pool_idx, k=20, draw_idx=0, seed0=1)
 
 
 def test_load_prediction_dump_roundtrip(tmp_path):
@@ -154,22 +179,20 @@ def test_build_manifest_has_expected_keys(tmp_path):
     new_dump = data.load_prediction_dump(new_path)
     paper_valid_dump = data.load_prediction_dump(valid_path)
     paper_test_dump = data.load_prediction_dump(test_path)
-    split = data.fixed_split(3, test_size=1, min_calibration=1)
+    split = data.fixed_split(3, test_size=1, seed=0, min_calibration=1)
 
+    scoring = replace(PAPER_SETTINGS.scoring, levels=(0.9,), windows=((0, 1),))
     manifest = data.build_manifest(
         new_dump=new_dump,
         paper_valid_dump=paper_valid_dump,
         paper_test_dump=paper_test_dump,
         new_split=split,
         balanced_by_scalars=False,
-        split_seed=data.DEFAULT_SPLIT_SEED,
-        alpha=0.1,
-        levels=[0.9],
-        windows=[(0, 1)],
+        settings=replace(PAPER_SETTINGS, scoring=scoring),
     )
 
     assert manifest["inputs"]["new"]["md5"] == new_dump.md5
-    assert manifest["split"]["seed"] == data.DEFAULT_SPLIT_SEED
+    assert manifest["split"]["seed"] == SPLIT.seed
     assert manifest["alpha"] == 0.1
     assert manifest["levels"] == [0.9]
     assert manifest["windows"] == [[0, 1]]

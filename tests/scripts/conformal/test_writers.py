@@ -7,10 +7,11 @@ import torch
 from autocast.metrics.coverage import MultiCoverage
 from autocast.scripts.conformal import scoring, writers
 from autocast.scripts.conformal.calibrate import fit_conformal, fit_emos, fit_raw
-from autocast.scripts.conformal.scoring import WINDOWS
 from autocast.utils.plots import compute_metrics_per_timestep_from_dataloader
 
-from .conftest import make_synthetic_dump
+from .conftest import PAPER_SETTINGS, make_synthetic_dump
+
+SCORING = PAPER_SETTINGS.scoring
 
 #: Headers of the eval's own ``rollout_metrics.csv`` and
 #: ``rollout_coverage_window_<w>.csv``, embedded so the layout tests do not
@@ -20,18 +21,17 @@ PAPER_COVERAGE_WINDOW_HEADER = ["coverage_level", "observed_mean", "channel_0"]
 
 
 def _fit_all(calibration, test):
-    raw = fit_raw(test["preds"])
-    emos, _ = fit_emos(calibration["trues"], calibration["preds"], test["preds"])
-    conformal, _ = fit_conformal(
-        calibration["trues"], calibration["preds"], test["preds"]
-    )
+    calibrated = (calibration["trues"], calibration["preds"], test["preds"], SCORING)
+    raw = fit_raw(test["preds"], SCORING)
+    emos, _ = fit_emos(*calibrated, sample_seed=0)
+    conformal, _ = fit_conformal(*calibrated)
     return {"raw": raw, "EMOS": emos, "conformal": conformal}
 
 
 def test_write_method_outputs_layout_and_headers(tmp_path):
     # n_frames=100 matches the real T=100 rollout so every configured window
     # (up to 65-99) survives unclipped -- this is the layout/header
-    # test, so it deliberately exercises the full WINDOWS list rather than
+    # test, so it deliberately exercises the paper's full window list rather than
     # the smaller T used for speed elsewhere.
     n_frames = 100
     calibration = make_synthetic_dump(b_total=40, n_frames=n_frames, seed=10)
@@ -46,10 +46,10 @@ def test_write_method_outputs_layout_and_headers(tmp_path):
         assert list(rollout_metrics.columns[:2]) == PAPER_ROLLOUT_METRICS_HEADER
         assert set(rollout_metrics["batch_idx"]) == {"all"}
         assert set(rollout_metrics["window"]) == {
-            f"{start}-{end}" for start, end in WINDOWS
+            f"{start}-{end}" for start, end in SCORING.windows
         }
 
-        for start, end in WINDOWS:
+        for start, end in SCORING.windows:
             path = method_dir / f"rollout_coverage_window_{start}-{end}.csv"
             assert path.exists()
             coverage_window = pd.read_csv(path)
@@ -80,7 +80,7 @@ def test_per_timestep_coverage_rows_match_eval_and_ingredients(tmp_path):
     dump = make_synthetic_dump(b_total=20, n_frames=n_frames, seed=14)
     # under-covered early, over-covered late, so each frame's value differs
     true = dump["trues"] * torch.linspace(2.0, 0.3, n_frames).view(1, -1, 1, 1, 1)
-    fitted = fit_raw(dump["preds"])
+    fitted = fit_raw(dump["preds"], SCORING)
     writers.write_method_outputs(tmp_path, fitted, true)
 
     per_timestep = pd.read_csv(
@@ -96,7 +96,8 @@ def test_per_timestep_coverage_rows_match_eval_and_ingredients(tmp_path):
     )
     ingredients = pd.read_csv(tmp_path / "per_frame_ingredients.csv")
     rebuilt = writers.per_level_coverage_rows(
-        scoring.observed_coverage_from_ingredients(ingredients)
+        scoring.observed_coverage_from_ingredients(ingredients, SCORING.levels),
+        SCORING.levels,
     )
     for name, values in reference.items():
         written = per_timestep.loc[name].to_numpy()
@@ -108,21 +109,23 @@ def test_write_coverage_map_and_bands(tmp_path):
     calibration = make_synthetic_dump(b_total=40, n_frames=6, seed=12)
     test = make_synthetic_dump(b_total=20, n_frames=6, seed=13)
     fitted_by_method = _fit_all(calibration, test)
-    level_index = scoring.LEVELS.index(scoring.NOMINAL_LEVEL)
+    nominal = SCORING.nominal_index
+    windows = SCORING.windows_within(6)
 
     coverage_by_method = {
         name: scoring.coverage_map_slice(
             test["trues"],
-            fitted.lower[..., level_index],
-            fitted.upper[..., level_index],
+            fitted.lower[..., nominal],
+            fitted.upper[..., nominal],
         )
         for name, fitted in fitted_by_method.items()
     }
     coverage_by_method_window = {
         name: scoring.coverage_map_by_window(
             test["trues"],
-            fitted.lower[..., level_index],
-            fitted.upper[..., level_index],
+            fitted.lower[..., nominal],
+            fitted.upper[..., nominal],
+            windows,
         )
         for name, fitted in fitted_by_method.items()
     }

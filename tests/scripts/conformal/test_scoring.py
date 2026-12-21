@@ -6,7 +6,9 @@ from autocast.metrics.ensemble import WinklerScore
 from autocast.scripts.conformal import scoring
 from autocast.scripts.conformal.calibrate import fit_conformal, fit_raw
 
-from .conftest import make_synthetic_dump
+from .conftest import PAPER_SETTINGS, make_synthetic_dump
+
+SCORING = PAPER_SETTINGS.scoring
 
 
 def test_band_coverage_matches_repo_coverage_class_on_raw_interval():
@@ -70,7 +72,7 @@ def test_coverage_calibration_error_matches_repo_multicoverage():
 def test_window_row_reconstructable_from_per_frame_ingredients():
     """Any window rebuilt from per_frame_ingredients.csv == the direct value."""
     dump = make_synthetic_dump(b_total=30, n_frames=10, seed=2)
-    fitted = fit_raw(dump["preds"])
+    fitted = fit_raw(dump["preds"], SCORING)
     # over-covered early, under-covered late: a window's coverage error then
     # depends on taking the absolute error frame by frame
     true = dump["trues"] * torch.linspace(0.3, 2.5, 10).view(1, 10, 1, 1, 1)
@@ -82,9 +84,11 @@ def test_window_row_reconstructable_from_per_frame_ingredients():
         for metric in ("nrmse", "vrmse", "crps", "ssr", "spread", "skill", "winkler"):
             rebuilt = scoring.reconstruct_window_metric(ingredients, window, metric)
             assert abs(rebuilt - direct[metric]) < 1e-4, metric
-        rebuilt_coverage = scoring.reconstruct_window_coverage(ingredients, window)
+        rebuilt_coverage = scoring.reconstruct_window_coverage(
+            ingredients, window, SCORING.levels
+        )
         assert abs(rebuilt_coverage - direct["coverage"]) < 1e-6
-        reference = MultiCoverage(coverage_levels=list(scoring.LEVELS))
+        reference = MultiCoverage(coverage_levels=list(SCORING.levels))
         start, end = window
         reference.update(dump["preds"][:, start:end], true[:, start:end])
         assert abs(direct["coverage"] - float(reference.compute())) < 1e-6
@@ -95,13 +99,14 @@ def test_conformal_coverage_close_to_nominal_on_exchangeable_data():
     calibration = make_synthetic_dump(b_total=200, n_frames=4, seed=3)
     test = make_synthetic_dump(b_total=100, n_frames=4, seed=4)
 
-    fitted, _ = fit_conformal(calibration["trues"], calibration["preds"], test["preds"])
-    level_index = scoring.LEVELS.index(scoring.NOMINAL_LEVEL)
-    lower = fitted.lower[..., level_index]
-    upper = fitted.upper[..., level_index]
+    fitted, _ = fit_conformal(
+        calibration["trues"], calibration["preds"], test["preds"], SCORING
+    )
+    lower = fitted.lower[..., SCORING.nominal_index]
+    upper = fitted.upper[..., SCORING.nominal_index]
 
     observed = float(scoring.band_coverage(test["trues"], lower, upper).mean())
-    assert abs(observed - scoring.NOMINAL_LEVEL) < 0.05
+    assert abs(observed - SCORING.nominal_level) < 0.05
 
 
 def _reference_rank_histogram(true, ensemble):
@@ -147,7 +152,7 @@ def test_spatial_mean_spread_skill_shape():
 
 def test_bootstrap_summary_has_boot_std_keys():
     dump = make_synthetic_dump(b_total=20, n_frames=4, seed=7)
-    fitted = fit_raw(dump["preds"])
+    fitted = fit_raw(dump["preds"], SCORING)
     summary = scoring.bootstrap_summary(fitted, dump["trues"], n_boot=10, seed=0)
     for key in ("coverage_90", "winkler_90", "nrmse", "vrmse", "crps", "ssr"):
         assert key in summary
@@ -169,7 +174,7 @@ def test_spatial_mean_spread_skill_is_one_for_a_calibrated_ensemble():
 def test_tail_split_windows_cover_the_paper_tail_exactly():
     """D30: the two extra windows split the paper's [31, 99) tail, no frame lost."""
     paper_tail, first_half, second_half = (31, 99), (31, 65), (65, 99)
-    assert {paper_tail, first_half, second_half} <= set(scoring.WINDOWS)
+    assert {paper_tail, first_half, second_half} <= set(SCORING.windows)
     halves = [*range(*first_half), *range(*second_half)]
     assert halves == list(range(*paper_tail))
 
@@ -178,9 +183,9 @@ def test_windows_within_clips_and_skips_out_of_range_windows():
     # T=8: (0,1),(0,4) fit unchanged; (6,12) clips to (6,8); everything
     # starting at or past frame 8 -- (13,30),(31,99),(31,65),(65,99) -- is
     # dropped rather than scored on an empty slice.
-    assert scoring.windows_within(8) == [(0, 1), (0, 4), (6, 8)]
+    assert SCORING.windows_within(8) == [(0, 1), (0, 4), (6, 8)]
     # T=100 (the real rollout length): every window survives unclipped.
-    assert scoring.windows_within(100) == list(scoring.WINDOWS)
+    assert SCORING.windows_within(100) == list(SCORING.windows)
 
 
 def test_coverage_map_by_window_pools_only_each_windows_frames():
@@ -191,7 +196,7 @@ def test_coverage_map_by_window_pools_only_each_windows_frames():
     lower[:, 6:] = 0.5  # truth 0 falls below the band on frames 6-7 ...
     lower[:, 6:, 0, 0] = -1.0  # ... except at pixel (0, 0)
 
-    maps = scoring.coverage_map_by_window(true, lower, upper)
+    maps = scoring.coverage_map_by_window(true, lower, upper, SCORING.windows_within(8))
 
     assert list(maps) == [(0, 1), (0, 4), (6, 8)]
     torch.testing.assert_close(maps[(0, 4)], torch.ones(2, 2, 1))

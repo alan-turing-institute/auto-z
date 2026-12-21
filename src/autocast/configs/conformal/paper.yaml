@@ -1,0 +1,35 @@
+# Settings of the conformal-calibration study, as used for the paper. Read by
+# autocast.scripts.conformal.{calibrate,sufficiency}; choose another file with
+# --settings.
+
+scoring:
+  # Headline miscoverage level: 90% central intervals.
+  alpha: 0.1
+  # Coverage levels of the reliability tables and of the "coverage" column (the
+  # average absolute calibration error). Must contain 1 - alpha.
+  levels:
+    [0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5,
+     0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95]
+  # Rollout windows, sliced [start, end): the paper's own (metric_windows_rollout in
+  # eval/encoder_processor_decoder.yaml), plus two that split its 31-99 tail exactly.
+  windows: [[0, 1], [0, 4], [6, 12], [13, 30], [31, 99], [31, 65], [65, 99]]
+  # Resamples of the test trajectories behind summary.csv's error bars.
+  n_bootstrap: 200
+  # Test trajectories kept in sample_fields.pt.
+  n_sample_field_trajectories: 5
+
+split:
+  seed: 20260709
+  # The 150-trajectory new set: 50 for testing, the rest for calibration.
+  test_size: 50
+  # With --balance-by-scalars, per distinct parameter setting. Gray-Scott has six
+  # patterns of 25 trajectories.
+  balanced_calibration_per_group: 17
+  balanced_test_per_group: 8
+
+sufficiency:
+  # Calibration-set sizes swept. 9 is the smallest that conformal prediction allows
+  # at alpha = 0.1, the only level this sweep evaluates.
+  k_grid: [9, 12, 15, 20, 30, 50, 75, 100]
+  # Random calibration subsets drawn at each size.
+  n_draws: 20
