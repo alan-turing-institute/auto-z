@@ -631,7 +631,9 @@ def reconstruct_window_metric(
 ) -> float:
     """Rebuild one ``sum_<metric>``-backed window value from the ingredients."""
     start, end = window
-    subset = ingredients[(ingredients["frame"] >= start) & (ingredients["frame"] < end)]
+    subset = ingredients.loc[
+        (ingredients["frame"] >= start) & (ingredients["frame"] < end)
+    ]
     return float(subset[f"sum_{metric}"].sum() / subset["n"].sum())
 
 
